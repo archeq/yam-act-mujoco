@@ -4,7 +4,10 @@
 # Usage:
 #   bash scripts/3-train.sh <hf-user>/<dataset-name> [job-name] [extra lerobot-train args...]
 #
-# Defaults to CUDA (for NVIDIA GPU). Pass --policy.device=cpu or mps if needed.
+# LeRobot picks the best available device automatically (cuda, mps, or cpu).
+# To force one, pass e.g. --policy.device=cpu. To resume an interrupted run:
+#   bash scripts/3-train.sh <repo> <job-name> --resume=true \
+#       --config_path=outputs/train/<job-name>/checkpoints/last/pretrained_model/train_config.json
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -16,7 +19,6 @@ cd "$ROOT"
 exec uv run lerobot-train \
     --dataset.repo_id="$REPO" \
     --policy.type=act \
-    --policy.device=cuda \
     --policy.private=true \
     --policy.push_to_hub=false \
     --output_dir="outputs/train/$JOB" \

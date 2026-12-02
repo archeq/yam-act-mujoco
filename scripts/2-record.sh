@@ -4,6 +4,10 @@
 # Usage:
 #   bash scripts/2-record.sh <hf-user>/<dataset-name> [num-episodes] [extra lerobot-record args...]
 #
+# On Wayland (e.g. Fedora) arm keys are read with evdev, which needs membership
+# in the input group once: sudo usermod -aG input $USER, then log out and back in.
+# Episode control keys (n/r/q) go to this terminal, so keep it focused.
+#
 # Arm keys (global listener):
 #   a / d   joint1 (base yaw)
 #   w / s   joint2 (shoulder pitch)
@@ -41,6 +45,7 @@ exec uv run lerobot-record \
     --dataset.reset_time_s=10 \
     --dataset.single_task="Pick up the red cube and put it on the green disk" \
     --dataset.streaming_encoding=true \
-    --dataset.rgb_encoder.vcodec=h264 \
+    --dataset.rgb_encoder.vcodec=libsvtav1 \
     --display_data=true \
+    --play_sounds=false \
     "$@"

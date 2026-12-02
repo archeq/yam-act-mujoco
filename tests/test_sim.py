@@ -1,11 +1,18 @@
 """Unit and integration tests for yam_sim."""
 
 from pathlib import Path
+import json
 
 import mujoco
 import numpy as np
 import pytest
 
+from yam_sim.eval_batch import (
+    EpisodeResult,
+    _evaluate_expert,
+    _write_results_json,
+    pick_device,
+)
 from yam_sim.expert import Expert
 from yam_sim.robot import (
     ACTUATORS,
@@ -21,7 +28,7 @@ from yam_sim.robot import (
     q_to_dict,
 )
 from yam_sim.task import is_episode_successful
-from yam_sim.teleop import YAMKeyboardConfig, YAMKeyboardTeleop
+from yam_sim.teleop import YAMKeyboardConfig, YAMKeyboardTeleop, _use_evdev
 
 
 @pytest.fixture(scope="module")
@@ -124,3 +131,55 @@ def test_expert_succeeds_across_seeded_episodes() -> None:
         assert successes == trials, f"Expected 5/5 expert successes, got {successes}/{trials}"
     finally:
         robot.disconnect()
+
+
+def test_use_evdev_respects_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("YAM_KEYBOARD_BACKEND", "evdev")
+    assert _use_evdev() is True
+
+    monkeypatch.setenv("YAM_KEYBOARD_BACKEND", "pynput")
+    assert _use_evdev() is False
+
+
+def test_pick_device_explicit_and_auto() -> None:
+    assert pick_device("cpu").type == "cpu"
+    assert pick_device(None).type in ("cuda", "mps", "cpu")
+
+
+def test_eval_batch_expert_video_and_json_report(tmp_path: Path) -> None:
+    if not DEFAULT_SCENE.is_file():
+        pytest.skip("YAM scene not fetched; run scripts/fetch_model.py first.")
+
+    video_dir = tmp_path / "videos"
+    video_dir.mkdir()
+    results_path = tmp_path / "results.json"
+
+    robot = YAMSim(YAMSimConfig(width=64, height=64, fps=30, seed=42))
+    robot.connect()
+    try:
+        results = _evaluate_expert(robot, num_episodes=1, video_dir=video_dir)
+    finally:
+        robot.disconnect()
+
+    assert len(results) == 1
+    assert isinstance(results[0], EpisodeResult)
+    assert results[0].success is True
+    assert results[0].first_on_disk_s is not None
+    mp4_file = video_dir / "episode_00.mp4"
+    assert mp4_file.is_file() and mp4_file.stat().st_size > 0
+
+    _write_results_json(
+        results_path,
+        mode="expert",
+        policy=None,
+        policy_type=None,
+        seed=42,
+        duration_s=10.0,
+        results=results,
+    )
+    saved = json.loads(results_path.read_text())
+    assert saved["mode"] == "expert"
+    assert saved["successes"] == 1
+    assert saved["success_rate"] == 1.0
+    assert "final_cube_z_m" in saved["episodes"][0]
+    assert "final_gripper_pos" in saved["episodes"][0]

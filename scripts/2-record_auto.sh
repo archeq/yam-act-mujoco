@@ -26,5 +26,5 @@ exec uv run python -m yam_sim.record_auto \
     --dataset.num_episodes="$EPISODES" \
     --dataset.single_task="Pick up the red cube and put it on the green disk" \
     --dataset.streaming_encoding=true \
-    --dataset.rgb_encoder.vcodec=h264 \
+    --dataset.rgb_encoder.vcodec=libsvtav1 \
     "$@"
