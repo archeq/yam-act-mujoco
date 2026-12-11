@@ -1,7 +1,6 @@
-"""Scripted IK expert for the YAM pick-and-place task using mink."""
+"""Scripted 6-DoF differential IK expert for YAM tasks using mink."""
 
 from dataclasses import dataclass
-from typing import Literal
 
 import mink
 import mujoco
@@ -13,63 +12,122 @@ from yam_sim.robot import (
     convert_q_radians_to_scaled,
     q_start_array,
 )
+from yam_sim.task import body_yaw, fold_cube_yaw, validate_task_name
 
-# Top-down grasp orientation for YAM's grasp_site:
+# Base top-down grasp orientation for YAM's grasp_site (world yaw = 0):
 # +z along fingertips -> -z world (straight down)
 # +y along finger rail -> +y world
 # +x -> -x world (keeps wrist_cam facing cleanly down toward the workspace)
-TARGET_GRIPPER_ROT = mink.SO3.from_matrix(
-    np.array(
-        [
-            [-1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, -1.0],
-        ],
-        dtype=np.float64,
-    )
+BASE_GRIPPER_ROT_MATRIX = np.array(
+    [
+        [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, -1.0],
+    ],
+    dtype=np.float64,
 )
+TARGET_GRIPPER_ROT = mink.SO3.from_matrix(BASE_GRIPPER_ROT_MATRIX)
 
 DAMPING = 1e-3
 IK_ITERATIONS = 100
 GRIPPER_OPEN = 100.0
 GRIPPER_CLOSED = 0.0
 
+CUBE_HEIGHT_M = 0.04
+GRASP_Z_FLOOR_M = 0.012
+PLACE_CLEARANCE_M = 0.004
+
+
+def gripper_rotation_for_yaw(yaw_rad: float) -> mink.SO3:
+    """Return top-down gripper SO3 rotated around world +Z by `fold_cube_yaw(yaw_rad)`."""
+    phi = fold_cube_yaw(yaw_rad)
+    c, s = float(np.cos(phi)), float(np.sin(phi))
+    rot_z = np.array(
+        [
+            [c, -s, 0.0],
+            [s, c, 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    return mink.SO3.from_matrix(rot_z @ BASE_GRIPPER_ROT_MATRIX)
+
 
 @dataclass(frozen=True)
 class Waypoint:
-    """Single waypoint along the expert trajectory."""
+    """Single waypoint along an expert trajectory."""
 
     name: str
-    target_xy: Literal["cube", "disk", "home"]
+    target_kind: str  # "body" | "disk" | "home"
+    target_name: str
     target_z: float
     q_gripper: float
     duration: float
+    align_yaw: bool = False
 
 
-# Floor is at z = -0.01 m; a 4 cm cube has center z = +0.01 m.
-# grasp_site is ~1 cm above the bottom edge of the finger pads, so target_z = 0.012 m
-# grasps squarely around the cube center with > 1 cm floor clearance.
-WAYPOINTS: tuple[Waypoint, ...] = (
-    Waypoint("above_cube", target_xy="cube", target_z=0.11, q_gripper=GRIPPER_OPEN, duration=1.5),
-    Waypoint("descend", target_xy="cube", target_z=0.012, q_gripper=GRIPPER_OPEN, duration=0.9),
-    Waypoint("close", target_xy="cube", target_z=0.012, q_gripper=GRIPPER_CLOSED, duration=0.5),
-    Waypoint("hold", target_xy="cube", target_z=0.012, q_gripper=GRIPPER_CLOSED, duration=0.2),
-    Waypoint("lift", target_xy="cube", target_z=0.11, q_gripper=GRIPPER_CLOSED, duration=0.9),
-    Waypoint("carry", target_xy="disk", target_z=0.11, q_gripper=GRIPPER_CLOSED, duration=1.3),
-    Waypoint("lower", target_xy="disk", target_z=0.020, q_gripper=GRIPPER_CLOSED, duration=0.9),
-    Waypoint("open", target_xy="disk", target_z=0.020, q_gripper=GRIPPER_OPEN, duration=0.4),
-    Waypoint("retreat", target_xy="disk", target_z=0.11, q_gripper=GRIPPER_OPEN, duration=0.7),
-    Waypoint("home", target_xy="home", target_z=0.0, q_gripper=GRIPPER_OPEN, duration=1.2),
-    Waypoint("rest", target_xy="home", target_z=0.0, q_gripper=GRIPPER_OPEN, duration=0.4),
+PICK_CUBE_WAYPOINTS: tuple[Waypoint, ...] = (
+    Waypoint("above_cube", "body", "cube", 0.11, GRIPPER_OPEN, 1.5),
+    Waypoint("descend", "body", "cube", GRASP_Z_FLOOR_M, GRIPPER_OPEN, 0.9),
+    Waypoint("close", "body", "cube", GRASP_Z_FLOOR_M, GRIPPER_CLOSED, 0.5),
+    Waypoint("hold", "body", "cube", GRASP_Z_FLOOR_M, GRIPPER_CLOSED, 0.2),
+    Waypoint("lift", "body", "cube", 0.11, GRIPPER_CLOSED, 0.9),
+    Waypoint("carry", "disk", "target", 0.11, GRIPPER_CLOSED, 1.3),
+    Waypoint("lower", "disk", "target", 0.020, GRIPPER_CLOSED, 0.9),
+    Waypoint("open", "disk", "target", 0.020, GRIPPER_OPEN, 0.4),
+    Waypoint("retreat", "disk", "target", 0.11, GRIPPER_OPEN, 0.7),
+    Waypoint("home", "home", "", 0.0, GRIPPER_OPEN, 1.2),
+    Waypoint("rest", "home", "", 0.0, GRIPPER_OPEN, 0.4),
 )
 
 
-class Expert:
-    """Plans joint-space pick-and-place trajectories using differential IK."""
+def _stack_transfer_waypoints(
+    src_body: str,
+    dst_body: str,
+    stack_level: int,
+) -> tuple[Waypoint, ...]:
+    """Build yaw-aligned pick-and-stack waypoints for placing `src_body` at `stack_level`."""
+    place_z = GRASP_Z_FLOOR_M + stack_level * CUBE_HEIGHT_M + PLACE_CLEARANCE_M
+    clearance_z = max(0.13, place_z + 0.075)
+    tag = f"l{stack_level}_{src_body}"
+    return (
+        Waypoint(f"{tag}_above_src", "body", src_body, clearance_z, GRIPPER_OPEN, 1.3, align_yaw=True),
+        Waypoint(f"{tag}_descend", "body", src_body, GRASP_Z_FLOOR_M, GRIPPER_OPEN, 0.9, align_yaw=True),
+        Waypoint(f"{tag}_close", "body", src_body, GRASP_Z_FLOOR_M, GRIPPER_CLOSED, 0.5, align_yaw=True),
+        Waypoint(f"{tag}_hold", "body", src_body, GRASP_Z_FLOOR_M, GRIPPER_CLOSED, 0.2, align_yaw=True),
+        Waypoint(f"{tag}_lift", "body", src_body, clearance_z, GRIPPER_CLOSED, 0.9, align_yaw=True),
+        Waypoint(f"{tag}_carry", "body", dst_body, clearance_z, GRIPPER_CLOSED, 1.4, align_yaw=True),
+        Waypoint(f"{tag}_lower", "body", dst_body, place_z, GRIPPER_CLOSED, 1.0, align_yaw=True),
+        Waypoint(f"{tag}_open", "body", dst_body, place_z, GRIPPER_OPEN, 0.45, align_yaw=True),
+        Waypoint(f"{tag}_retreat", "body", dst_body, clearance_z, GRIPPER_OPEN, 0.8, align_yaw=True),
+    )
 
-    def __init__(self, model: mujoco.MjModel, fps: int):
+
+def _waypoints_for_task(task_name: str) -> tuple[Waypoint, ...]:
+    validated = validate_task_name(task_name)
+    if validated == "pick_cube":
+        return PICK_CUBE_WAYPOINTS
+
+    tail = (
+        Waypoint("home", "home", "", 0.0, GRIPPER_OPEN, 1.1),
+        Waypoint("rest", "home", "", 0.0, GRIPPER_OPEN, 0.4),
+    )
+    stage1 = _stack_transfer_waypoints("cube_red", "cube_blue", stack_level=1)
+    if validated == "stack_cubes":
+        return (*stage1, *tail)
+
+    stage2 = _stack_transfer_waypoints("cube_yellow", "cube_blue", stack_level=2)
+    return (*stage1, *stage2, *tail)
+
+
+class Expert:
+    """Plans joint-space trajectories using 6-DoF differential IK (mink)."""
+
+    def __init__(self, model: mujoco.MjModel, fps: int, task_name: str = "pick_cube"):
         self.model = model
         self.fps = fps
+        self.task_name = validate_task_name(task_name)
+        self.waypoints = _waypoints_for_task(self.task_name)
 
         self.mink_configuration = mink.Configuration(model)
         self.frame_task = mink.FrameTask(
@@ -82,7 +140,9 @@ class Expert:
         self.limits = [mink.ConfigurationLimit(model)]
 
         self.obs_qposadr = [int(model.joint(name).qposadr[0]) for name in OBSERVED_JOINTS]
-        self.disk_xy = model.geom("target").pos[:2].copy()
+        self.disk_xy = (
+            model.geom("target").pos[:2].copy() if self.task_name == "pick_cube" else None
+        )
         self.q_start = q_start_array()
 
     def _solve_diff_ik(self, target_pose: SE3) -> np.ndarray:
@@ -104,17 +164,25 @@ class Expert:
         return convert_q_radians_to_scaled(self.model, q_rad)
 
     def _calculate_target_pose(self, simulation_data: mujoco.MjData, waypoint: Waypoint) -> SE3:
-        if waypoint.target_xy == "cube":
-            translation_xy = simulation_data.body("cube").xpos[:2]
-        elif waypoint.target_xy == "disk":
+        if waypoint.target_kind == "body":
+            translation_xy = simulation_data.body(waypoint.target_name).xpos[:2]
+            rotation = (
+                gripper_rotation_for_yaw(body_yaw(simulation_data, waypoint.target_name))
+                if waypoint.align_yaw
+                else TARGET_GRIPPER_ROT
+            )
+        elif waypoint.target_kind == "disk":
+            if self.disk_xy is None:
+                raise ValueError("Disk target requested on a scene without a target disk.")
             translation_xy = self.disk_xy
+            rotation = TARGET_GRIPPER_ROT
         else:
-            raise ValueError(f"Unsupported waypoint target_xy for IK: {waypoint.target_xy}")
+            raise ValueError(f"Unsupported waypoint target_kind for IK: {waypoint.target_kind}")
 
         translation = np.array(
             [translation_xy[0], translation_xy[1], waypoint.target_z], dtype=np.float64
         )
-        return SE3.from_rotation_and_translation(TARGET_GRIPPER_ROT, translation)
+        return SE3.from_rotation_and_translation(rotation, translation)
 
     def _build_trajectory(
         self, q_current: np.ndarray, q_goal: np.ndarray, duration: float
@@ -125,7 +193,7 @@ class Expert:
     def _calculate_q_goal(
         self, waypoint: Waypoint, simulation_data: mujoco.MjData
     ) -> np.ndarray:
-        if waypoint.target_xy == "home":
+        if waypoint.target_kind == "home":
             q_goal = self.q_start.copy()
         else:
             target_pose = self._calculate_target_pose(simulation_data, waypoint)
@@ -140,7 +208,7 @@ class Expert:
 
         segments: list[np.ndarray] = []
         q_current = self.q_start.copy()
-        for waypoint in WAYPOINTS:
+        for waypoint in self.waypoints:
             q_goal = self._calculate_q_goal(waypoint, simulation_data)
             segments.append(self._build_trajectory(q_current, q_goal, waypoint.duration))
             q_current = q_goal

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Open the YAM pick-and-place scene in the interactive MuJoCo viewer.
+# Open a YAM task scene in the interactive MuJoCo viewer.
 #
 # Usage:
-#   bash scripts/1-view.sh
+#   bash scripts/1-view.sh [pick_cube|stack_cubes|stack_cubes_3]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SCENE="$ROOT/assets/menagerie/i2rt_yam/pick_cube.xml"
+TASK="${1:-pick_cube}"
+SCENE="$ROOT/assets/menagerie/i2rt_yam/${TASK}.xml"
 
 bash "$ROOT/scripts/0-fetch-model.sh" >/dev/null
 cd "$ROOT"

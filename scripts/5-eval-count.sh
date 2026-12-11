@@ -6,15 +6,19 @@
 #   bash scripts/5-eval-count.sh [checkpoint-dir-or-hf-repo] [extra args...]
 #
 # Extra args (see yam_sim/eval_batch.py):
-#   --num-episodes=10      number of episodes (default 10)
-#   --duration=20          length of one episode in seconds (default 20)
-#   --seed=1000            seed of cube positions for reproducible checkpoint comparison
-#   --device=cpu           force a device (default: cuda, then mps, then cpu)
-#   --display-data         show the cameras live in Rerun
+#   --task-name=stack_cubes        task scene & success check (default: pick_cube)
+#   --num-episodes=10              number of episodes (default 10)
+#   --duration=20                  length of one episode in seconds (default 20)
+#   --seed=1000                    seed of cube positions for reproducible comparison
+#   --temporal-ensemble-coeff=0.01 enable ACT temporal ensembling at eval time
+#   --no-wrist-cam                 disable wrist camera (front-only ablation)
+#   --device=cpu                   force a device (default: cuda, then mps, then cpu)
+#   --display-data                 show the cameras live in Rerun
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CKPT="${1:-$ROOT/outputs/train/act-yam-pick-cube/checkpoints/last/pretrained_model}"
+TASK_NAME="${TASK:-pick_cube}"
 shift $(( $# > 1 ? 1 : $# ))
 
 bash "$ROOT/scripts/0-fetch-model.sh" >/dev/null
@@ -36,6 +40,7 @@ OUT="$ROOT/outputs/eval/$NAME"
 
 exec uv run python -m yam_sim.eval_batch \
     --mode=policy \
+    --task-name="$TASK_NAME" \
     --policy-path="$CKPT" \
     --num-episodes=10 \
     --duration=20 \

@@ -1,7 +1,9 @@
-"""Record pick-and-place episodes with the scripted IK expert into a LeRobot dataset.
+"""Record episodes with the scripted 6-DoF IK expert into a LeRobot dataset.
 
 Usage:
-    uv run python -m yam_sim.record_auto --dataset.repo_id=<user>/<name> [flags...]
+    uv run python -m yam_sim.record_auto \
+        --task_name=stack_cubes \
+        --dataset.repo_id=<user>/<name> [flags...]
 """
 
 from dataclasses import dataclass, field
@@ -17,7 +19,7 @@ from lerobot.utils.utils import init_logging
 
 from yam_sim.expert import Expert
 from yam_sim.robot import YAMSim, YAMSimConfig, q_to_dict
-from yam_sim.task import is_episode_successful
+from yam_sim.task import default_task_description, is_episode_successful, validate_task_name
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +27,8 @@ logger = logging.getLogger(__name__)
 @dataclass
 class RecordAutoConfig:
     dataset: DatasetRecordConfig = field(default_factory=DatasetRecordConfig)
+    task_name: str = "pick_cube"
+    include_wrist_cam: bool = True
     seed: int | None = None
     display_data: bool = False
 
@@ -34,12 +38,21 @@ class AutoRecorder:
 
     def __init__(self, cfg: RecordAutoConfig):
         self.cfg = cfg
-        self.robot = YAMSim(YAMSimConfig(fps=cfg.dataset.fps, seed=cfg.seed))
+        self.task_name = validate_task_name(cfg.task_name)
+        self.task_prompt = cfg.dataset.single_task or default_task_description(self.task_name)
+        self.robot = YAMSim(
+            YAMSimConfig(
+                task_name=self.task_name,
+                fps=cfg.dataset.fps,
+                seed=cfg.seed,
+                include_wrist_cam=cfg.include_wrist_cam,
+            )
+        )
         self.dataset = self._create_dataset()
         self.robot.connect()
-        self.expert = Expert(self.robot.model, cfg.dataset.fps)
+        self.expert = Expert(self.robot.model, cfg.dataset.fps, task_name=self.task_name)
         if cfg.display_data:
-            init_rerun(session_name="yam_recording")
+            init_rerun(session_name=f"yam_recording_{self.task_name}")
 
     def _create_dataset(self) -> LeRobotDataset:
         dataset_cfg = self.cfg.dataset
@@ -69,17 +82,18 @@ class AutoRecorder:
             while self.dataset.num_episodes < num_episodes and attempts < max_attempts:
                 attempts += 1
                 self.run_episode()
-                if is_episode_successful(self.robot.model, self.robot.data):
+                if is_episode_successful(self.robot.model, self.robot.data, self.task_name):
                     self.dataset.save_episode()
                     logger.info(
-                        "Attempt %d: saved episode %d/%d.",
+                        "Attempt %d: saved episode %d/%d (%s).",
                         attempts,
                         self.dataset.num_episodes,
                         num_episodes,
+                        self.task_name,
                     )
                 else:
                     self.dataset.clear_episode_buffer()
-                    logger.warning("Attempt %d: failed, discarded.", attempts)
+                    logger.warning("Attempt %d: failed, discarded (%s).", attempts, self.task_name)
 
     def run_episode(self) -> None:
         self.robot.reset()
@@ -92,7 +106,7 @@ class AutoRecorder:
                 {
                     **build_dataset_frame(self.dataset.features, observation, prefix=OBS_STR),
                     **build_dataset_frame(self.dataset.features, action, prefix=ACTION),
-                    "task": self.cfg.dataset.single_task,
+                    "task": self.task_prompt,
                 }
             )
 

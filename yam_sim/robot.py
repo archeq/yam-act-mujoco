@@ -9,6 +9,8 @@ import numpy as np
 from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.robots import Robot, RobotConfig
 
+from yam_sim.task import TASK_CUBE_BODIES, TASK_SCENE_FILES, validate_task_name
+
 # Six revolute arm joints plus the linear parallel gripper actuator.
 # LeRobot represents arm joints in [-100, 100] and gripper in [0, 100].
 ARM_JOINTS: tuple[str, ...] = (
@@ -27,7 +29,7 @@ OBSERVED_JOINTS: tuple[str, ...] = (*ARM_JOINTS, "left_finger")
 FINGER_JOINTS: tuple[str, str] = ("left_finger", "right_finger")
 
 # Home pose in normalized units: arm hovering over the workspace with wrist_cam
-# pointing down at both the red cube spawn region and the green target disk.
+# pointing down at both the cube spawn region and target area.
 # Corresponds to approximately [0.0, 1.30, 1.65, -1.45, 0.0, 0.0] rad + open gripper.
 Q_START: dict[str, float] = {
     "joint1": -9.09,
@@ -39,11 +41,23 @@ Q_START: dict[str, float] = {
     "gripper": 100.0,
 }
 
-DEFAULT_SCENE = Path(__file__).resolve().parents[1] / "assets/menagerie/i2rt_yam/pick_cube.xml"
+MENAGERIE_MODEL_DIR = Path(__file__).resolve().parents[1] / "assets/menagerie/i2rt_yam"
+DEFAULT_SCENE = MENAGERIE_MODEL_DIR / TASK_SCENE_FILES["pick_cube"]
 
-# Cube spawn rectangle in world XY (metres). Kept clear of the target disk at (0.26, -0.18).
+# Cube spawn rectangle in world XY (metres) for pick_cube (kept clear of disk at (0.26, -0.18)).
 CUBE_POS_MIN = (0.26, -0.06)
 CUBE_POS_MAX = (0.40, 0.12)
+
+# Spawn rectangle and minimum separation (metres) for multi-cube stacking tasks.
+STACK_POS_MIN = (0.24, -0.15)
+STACK_POS_MAX = (0.39, 0.15)
+MIN_CUBE_SEPARATION = 0.095
+
+
+def scene_path_for_task(task_name: str) -> Path:
+    """Return the installed MuJoCo scene XML path for `task_name`."""
+    validated = validate_task_name(task_name)
+    return MENAGERIE_MODEL_DIR / TASK_SCENE_FILES[validated]
 
 
 def get_q_limits_radians(model: mujoco.MjModel) -> np.ndarray:
@@ -92,14 +106,43 @@ def q_start_array() -> np.ndarray:
     return np.array([Q_START[name] for name in ACTUATORS], dtype=np.float64)
 
 
+def _sample_separated_xy(
+    rng: np.random.Generator,
+    count: int,
+    pos_min: tuple[float, float],
+    pos_max: tuple[float, float],
+    min_sep: float,
+    max_attempts: int = 500,
+) -> list[np.ndarray]:
+    """Sample `count` 2D points inside [pos_min, pos_max] at least `min_sep` apart."""
+    for _ in range(max_attempts):
+        points: list[np.ndarray] = []
+        for _ in range(count):
+            candidate = rng.uniform(pos_min, pos_max)
+            if all(float(np.linalg.norm(candidate - prev)) >= min_sep for prev in points):
+                points.append(candidate)
+            else:
+                break
+        if len(points) == count:
+            return points
+    raise RuntimeError(f"Failed to sample {count} separated cube positions after {max_attempts} tries.")
+
+
 @RobotConfig.register_subclass("yam_sim")
 @dataclass
 class YAMSimConfig(RobotConfig):
-    scene_path: str = str(DEFAULT_SCENE)
+    task_name: str = "pick_cube"
+    scene_path: str = ""
     width: int = 128
     height: int = 128
     fps: int = 30
     seed: int | None = None
+    include_wrist_cam: bool = True
+
+    def resolved_scene_path(self) -> Path:
+        if self.scene_path:
+            return Path(self.scene_path)
+        return scene_path_for_task(self.task_name)
 
 
 class YAMSim(Robot):
@@ -115,9 +158,13 @@ class YAMSim(Robot):
 
     def __init__(self, config: YAMSimConfig):
         super().__init__(config)
+        validate_task_name(config.task_name)
         self.config = config
         self.connected = False
         self.rng = np.random.default_rng(config.seed)
+        self.active_cameras: dict[str, str] = (
+            dict(self.cameras) if config.include_wrist_cam else {"front": "front"}
+        )
 
     @property
     def _servo_features(self) -> dict[str, type]:
@@ -126,11 +173,11 @@ class YAMSim(Robot):
     @property
     def _camera_features(self) -> dict[str, tuple[int, int, int]]:
         shape = (self.config.height, self.config.width, 3)
-        return {name: shape for name in self.cameras}
+        return {name: shape for name in self.active_cameras}
 
     @property
     def observation_features(self) -> dict[str, type | tuple[int, int, int]]:
-        """Observation schema: 7 actuator positions and 2 RGB cameras (HxWx3)."""
+        """Observation schema: 7 actuator positions and active RGB cameras (HxWx3)."""
         return {**self._servo_features, **self._camera_features}
 
     @property
@@ -154,7 +201,7 @@ class YAMSim(Robot):
 
     def connect(self, calibrate: bool = True) -> None:
         """Load the MuJoCo scene, initialize the renderer, and sync simulation timestep."""
-        scene_file = Path(self.config.scene_path)
+        scene_file = self.config.resolved_scene_path()
         if not scene_file.is_file():
             raise FileNotFoundError(
                 f"MuJoCo scene not found at {scene_file}. "
@@ -174,7 +221,11 @@ class YAMSim(Robot):
         self.actuator_ids = np.array(
             [self.model.actuator(name).id for name in ACTUATORS], dtype=np.int64
         )
-        self.cube_qposadr = int(self.model.joint("cube").qposadr[0])
+        cube_names = TASK_CUBE_BODIES[self.config.task_name]
+        self.cube_qposadrs: dict[str, int] = {
+            name: int(self.model.joint(name).qposadr[0]) for name in cube_names
+        }
+        self.cube_qposadr = self.cube_qposadrs[cube_names[0]]
 
         self.mujoco_steps_per_action = round(1.0 / self.config.fps / self.model.opt.timestep)
         self.model.opt.timestep = 1.0 / self.config.fps / self.mujoco_steps_per_action
@@ -183,10 +234,27 @@ class YAMSim(Robot):
         self.reset()
 
     def _reset_objects(self) -> None:
-        """Randomize task objects on episode reset (override in future multi-object tasks)."""
-        self.data.qpos[self.cube_qposadr : self.cube_qposadr + 2] = self.rng.uniform(
-            CUBE_POS_MIN, CUBE_POS_MAX
+        """Randomize task objects (position and, for stacking tasks, random yaw orientation)."""
+        if self.config.task_name == "pick_cube":
+            self.data.qpos[self.cube_qposadr : self.cube_qposadr + 2] = self.rng.uniform(
+                CUBE_POS_MIN, CUBE_POS_MAX
+            )
+            return
+
+        cube_names = TASK_CUBE_BODIES[self.config.task_name]
+        positions = _sample_separated_xy(
+            self.rng,
+            len(cube_names),
+            STACK_POS_MIN,
+            STACK_POS_MAX,
+            MIN_CUBE_SEPARATION,
         )
+        for name, xy in zip(cube_names, positions, strict=True):
+            adr = self.cube_qposadrs[name]
+            self.data.qpos[adr : adr + 2] = xy
+            yaw = float(self.rng.uniform(-np.pi, np.pi))
+            half_yaw = 0.5 * yaw
+            self.data.qpos[adr + 3 : adr + 7] = [np.cos(half_yaw), 0.0, 0.0, np.sin(half_yaw)]
 
     def reset(self) -> None:
         """Reset arm to Q_START (with both fingers synced) and randomize task objects."""
@@ -200,12 +268,12 @@ class YAMSim(Robot):
         mujoco.mj_forward(self.model, self.data)
 
     def get_observation(self) -> RobotObservation:
-        """Read normalized joint positions and render front + wrist_cam RGB frames."""
+        """Read normalized joint positions and render active camera RGB frames."""
         q_radians = self.data.qpos[self.obs_qposadr]
         q_scaled = convert_q_radians_to_scaled(self.model, q_radians)
         observation: RobotObservation = q_to_dict(q_scaled)
 
-        for name, camera in self.cameras.items():
+        for name, camera in self.active_cameras.items():
             self.renderer.update_scene(self.data, camera=camera)
             observation[name] = self.renderer.render()
 

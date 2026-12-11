@@ -27,7 +27,11 @@ from yam_sim.robot import (
     q_start_array,
     q_to_dict,
 )
-from yam_sim.task import is_episode_successful
+from yam_sim.task import (
+    fold_cube_yaw,
+    is_episode_successful,
+    yaw_alignment_error_deg,
+)
 from yam_sim.teleop import YAMKeyboardConfig, YAMKeyboardTeleop, _use_evdev
 
 
@@ -171,6 +175,7 @@ def test_eval_batch_expert_video_and_json_report(tmp_path: Path) -> None:
     _write_results_json(
         results_path,
         mode="expert",
+        task_name="pick_cube",
         policy=None,
         policy_type=None,
         seed=42,
@@ -179,7 +184,56 @@ def test_eval_batch_expert_video_and_json_report(tmp_path: Path) -> None:
     )
     saved = json.loads(results_path.read_text())
     assert saved["mode"] == "expert"
+    assert saved["task_name"] == "pick_cube"
     assert saved["successes"] == 1
     assert saved["success_rate"] == 1.0
     assert "final_cube_z_m" in saved["episodes"][0]
     assert "final_gripper_pos" in saved["episodes"][0]
+
+
+def test_fold_cube_yaw_and_alignment_symmetry() -> None:
+    assert np.isclose(fold_cube_yaw(0.0), 0.0, atol=1e-9)
+    assert np.isclose(fold_cube_yaw(np.pi / 2.0), 0.0, atol=1e-9)
+    assert np.isclose(fold_cube_yaw(-np.pi), 0.0, atol=1e-9)
+    for angle in np.linspace(-np.pi, np.pi, 37):
+        folded = fold_cube_yaw(float(angle))
+        assert -np.pi / 4.0 - 1e-9 <= folded <= np.pi / 4.0 + 1e-9
+
+    assert yaw_alignment_error_deg(0.2, 0.2 + np.pi / 2.0) < 1e-6
+    assert np.isclose(yaw_alignment_error_deg(0.0, np.pi / 4.0), 45.0, atol=1e-5)
+
+
+def test_yam_sim_front_only_camera_ablation() -> None:
+    robot = YAMSim(
+        YAMSimConfig(task_name="stack_cubes", width=64, height=64, include_wrist_cam=False, seed=1)
+    )
+    robot.connect()
+    try:
+        obs = robot.get_observation()
+        assert "front" in obs
+        assert "wrist" not in obs
+        assert "wrist" not in robot.observation_features
+    finally:
+        robot.disconnect()
+
+
+@pytest.mark.parametrize("task_name", ["stack_cubes", "stack_cubes_3"])
+def test_stacking_expert_succeeds_with_random_yaw(task_name: str) -> None:
+    robot = YAMSim(YAMSimConfig(task_name=task_name, width=64, height=64, fps=30, seed=11))
+    robot.connect()
+    try:
+        expert = Expert(robot.model, fps=30, task_name=task_name)
+        trials = 3
+        successes = 0
+        for _ in range(trials):
+            robot.reset()
+            trajectory = expert.plan_trajectory(robot.data)
+            assert trajectory.ndim == 2 and trajectory.shape[1] == len(ACTUATORS)
+            assert np.all(np.isfinite(trajectory))
+            for q_target in trajectory:
+                robot.send_action(q_to_dict(q_target))
+            successes += int(is_episode_successful(robot.model, robot.data, task_name))
+
+        assert successes == trials, f"Expected {trials}/{trials} successes on {task_name}, got {successes}"
+    finally:
+        robot.disconnect()

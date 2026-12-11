@@ -14,6 +14,10 @@ if [ ! -d "$MODEL_DIR" ]; then
     git -C "$ROOT/assets/menagerie" sparse-checkout set i2rt_yam
 fi
 
-if [ -f "$ROOT/yam_sim/scene.xml" ]; then
-    cp "$ROOT/yam_sim/scene.xml" "$MODEL_DIR/pick_cube.xml"
-fi
+for pair in "scene.xml:pick_cube.xml" "scene_stack.xml:stack_cubes.xml" "scene_stack3.xml:stack_cubes_3.xml"; do
+    src="${pair%%:*}"
+    dst="${pair##*:}"
+    if [ -f "$ROOT/yam_sim/$src" ]; then
+        cp "$ROOT/yam_sim/$src" "$MODEL_DIR/$dst"
+    fi
+done

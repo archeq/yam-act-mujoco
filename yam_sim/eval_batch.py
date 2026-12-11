@@ -1,21 +1,22 @@
 """Batch evaluation of a trained LeRobot policy or the scripted expert on YAMSim.
 
-Works with any LeRobot policy architecture (ACT, Diffusion, SmolVLA, etc.) from a
-local checkpoint directory or a Hugging Face Hub repository ID. Optionally records
-front-camera MP4 videos, saves a structured JSON summary, and streams to Rerun.
+Supports `pick_cube`, `stack_cubes` (2-cube 6-DoF yaw-aligned stacking), and
+`stack_cubes_3` (3-cube tower). Works with any LeRobot policy architecture (ACT,
+Diffusion, SmolVLA, etc.) from a local checkpoint directory or HF Hub repo ID.
 
 Usage:
-    # Evaluate the scripted expert on 20 random episodes:
-    uv run python -m yam_sim.eval_batch --mode=expert --num-episodes=20 --seed=0
+    # Evaluate the 6-DoF stacking expert on 20 random episodes:
+    uv run python -m yam_sim.eval_batch --mode=expert --task-name=stack_cubes --num-episodes=20
 
     # Evaluate a trained policy checkpoint (or HF Hub repo) with video + JSON report:
     uv run python -m yam_sim.eval_batch \
         --mode=policy \
-        --policy-path=outputs/train/act-yam-pick-cube/checkpoints/last/pretrained_model \
-        --num-episodes=10 \
+        --task-name=stack_cubes \
+        --policy-path=outputs/train/act-yam-stack-cubes/checkpoints/last/pretrained_model \
+        --num-episodes=20 \
         --seed=1000 \
-        --video-dir=outputs/eval/act-yam-pick-cube_last/videos \
-        --results=outputs/eval/act-yam-pick-cube_last/results.json
+        --video-dir=outputs/eval/act-yam-stack-cubes_last/videos \
+        --results=outputs/eval/act-yam-stack-cubes_last/results.json
 """
 
 import argparse
@@ -37,7 +38,14 @@ from yam_sim.robot import (
     convert_q_radians_to_scaled,
     q_to_dict,
 )
-from yam_sim.task import TASK_DESCRIPTION, cube_to_target_distance, is_episode_successful
+from yam_sim.task import (
+    SUPPORTED_TASKS,
+    TASK_CUBE_BODIES,
+    default_task_description,
+    is_episode_successful,
+    task_metrics,
+    validate_task_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,23 +57,38 @@ class EpisodeResult:
     episode: int
     success: bool
     cube_start_xy: tuple[float, float]
-    final_distance_to_disk_m: float
+    final_error_m: float
     final_cube_z_m: float
     final_gripper_pos: float
-    first_on_disk_s: float | None
+    first_success_s: float | None
+    final_yaw_error_deg: float | None = None
+
+    @property
+    def final_distance_to_disk_m(self) -> float:
+        """Backwards-compatible alias for `final_error_m`."""
+        return self.final_error_m
+
+    @property
+    def first_on_disk_s(self) -> float | None:
+        """Backwards-compatible alias for `first_success_s`."""
+        return self.first_success_s
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "episode": self.episode,
             "success": self.success,
             "cube_start_xy": [round(self.cube_start_xy[0], 4), round(self.cube_start_xy[1], 4)],
-            "final_distance_to_disk_m": round(self.final_distance_to_disk_m, 4),
+            "final_error_m": round(self.final_error_m, 4),
+            "final_distance_to_disk_m": round(self.final_error_m, 4),
             "final_cube_z_m": round(self.final_cube_z_m, 4),
             "final_gripper_pos": round(self.final_gripper_pos, 2),
             "first_on_disk_s": (
-                round(self.first_on_disk_s, 3) if self.first_on_disk_s is not None else None
+                round(self.first_success_s, 3) if self.first_success_s is not None else None
             ),
         }
+        if self.final_yaw_error_deg is not None:
+            payload["final_yaw_error_deg"] = round(self.final_yaw_error_deg, 2)
+        return payload
 
 
 def pick_device(name: str | None) -> torch.device:
@@ -124,40 +147,55 @@ def _collect_episode_result(
     robot: YAMSim,
     episode_idx: int,
     cube_start_xy: np.ndarray,
-    first_on_disk_s: float | None,
+    first_success_s: float | None,
 ) -> EpisodeResult:
-    ok = is_episode_successful(robot.model, robot.data)
-    dist = cube_to_target_distance(robot.model, robot.data)
-    cube_z = float(robot.data.body("cube").xpos[2])
+    task_name = robot.config.task_name
+    ok = is_episode_successful(robot.model, robot.data, task_name)
+    metrics = task_metrics(robot.model, robot.data, task_name)
     q_scaled = convert_q_radians_to_scaled(robot.model, robot.data.qpos[robot.obs_qposadr])
+    yaw_err = metrics["yaw_error_deg"]
     return EpisodeResult(
         episode=episode_idx,
         success=ok,
         cube_start_xy=(float(cube_start_xy[0]), float(cube_start_xy[1])),
-        final_distance_to_disk_m=dist,
-        final_cube_z_m=cube_z,
+        final_error_m=float(metrics["primary_error_m"]),
+        final_cube_z_m=float(metrics["top_cube_z_m"]),
         final_gripper_pos=float(q_scaled[-1]),
-        first_on_disk_s=first_on_disk_s,
+        first_success_s=first_success_s,
+        final_yaw_error_deg=float(yaw_err) if yaw_err is not None else None,
     )
 
 
 def _format_episode_line(result: EpisodeResult, total: int) -> str:
     status = "OK  " if result.success else "FAIL"
+    yaw_part = (
+        f" | yaw={result.final_yaw_error_deg:.1f}°"
+        if result.final_yaw_error_deg is not None
+        else ""
+    )
     return (
         f"Episode {result.episode + 1:02d}/{total}: {status} | "
-        f"dist={result.final_distance_to_disk_m * 100:.2f} cm | "
-        f"z={result.final_cube_z_m * 100:.2f} cm | "
+        f"err={result.final_error_m * 100:.2f} cm | "
+        f"z={result.final_cube_z_m * 100:.2f} cm{yaw_part} | "
         f"gripper={result.final_gripper_pos:.1f}"
     )
 
 
-def _load_policy(policy_path: str, device: torch.device) -> tuple[Any, Any, Any, str]:
+def _load_policy(
+    policy_path: str,
+    device: torch.device,
+    temporal_ensemble_coeff: float | None = None,
+) -> tuple[Any, Any, Any, str]:
     from lerobot.configs import PreTrainedConfig
     from lerobot.policies import get_policy_class, make_pre_post_processors
 
     policy_cfg = PreTrainedConfig.from_pretrained(policy_path)
     policy_cfg.pretrained_path = policy_path
     policy_cfg.device = device.type
+    if temporal_ensemble_coeff is not None and hasattr(policy_cfg, "temporal_ensemble_coeff"):
+        policy_cfg.temporal_ensemble_coeff = temporal_ensemble_coeff
+        if hasattr(policy_cfg, "n_action_steps"):
+            policy_cfg.n_action_steps = 1
 
     policy = get_policy_class(policy_cfg.type).from_pretrained(policy_path, config=policy_cfg)
     policy.to(device).eval()
@@ -167,8 +205,19 @@ def _load_policy(policy_path: str, device: torch.device) -> tuple[Any, Any, Any,
         pretrained_path=policy_path,
         preprocessor_overrides={"device_processor": {"device": device.type}},
     )
-    logger.info("Loaded policy %s from %s on %s.", policy_cfg.type, policy_path, device)
+    logger.info(
+        "Loaded policy %s from %s on %s (temporal_ensemble_coeff=%s).",
+        policy_cfg.type,
+        policy_path,
+        device,
+        getattr(policy_cfg, "temporal_ensemble_coeff", None),
+    )
     return policy, preprocessor, postprocessor, str(policy_cfg.type)
+
+
+def _primary_cube_xy(robot: YAMSim) -> np.ndarray:
+    primary_body = TASK_CUBE_BODIES[robot.config.task_name][0]
+    return robot.data.body(primary_body).xpos[:2].copy()
 
 
 def _evaluate_expert(
@@ -177,14 +226,15 @@ def _evaluate_expert(
     video_dir: Path | None = None,
     display_data: bool = False,
 ) -> list[EpisodeResult]:
-    expert = Expert(robot.model, robot.config.fps)
+    task_name = robot.config.task_name
+    expert = Expert(robot.model, robot.config.fps, task_name=task_name)
     log_rerun = _get_rerun_logger(display_data)
     results: list[EpisodeResult] = []
 
     for ep in range(num_episodes):
         robot.reset()
-        start_xy = robot.data.body("cube").xpos[:2].copy()
-        first_on_disk_s: float | None = None
+        start_xy = _primary_cube_xy(robot)
+        first_success_s: float | None = None
         video = VideoWriter(robot, video_dir / f"episode_{ep:02d}.mp4", robot.config.fps) if video_dir else None
 
         try:
@@ -196,13 +246,13 @@ def _evaluate_expert(
                     video.add()
                 if log_rerun is not None and obs is not None:
                     log_rerun(observation=obs, action=action)
-                if first_on_disk_s is None and is_episode_successful(robot.model, robot.data):
-                    first_on_disk_s = (step + 1) / robot.config.fps
+                if first_success_s is None and is_episode_successful(robot.model, robot.data, task_name):
+                    first_success_s = (step + 1) / robot.config.fps
         finally:
             if video is not None:
                 video.close()
 
-        result = _collect_episode_result(robot, ep, start_xy, first_on_disk_s)
+        result = _collect_episode_result(robot, ep, start_xy, first_success_s)
         results.append(result)
         print(_format_episode_line(result, num_episodes))
 
@@ -215,15 +265,21 @@ def _evaluate_policy(
     num_episodes: int,
     duration_s: float,
     device: torch.device,
-    task: str = TASK_DESCRIPTION,
+    task: str,
     video_dir: Path | None = None,
     display_data: bool = False,
+    temporal_ensemble_coeff: float | None = None,
 ) -> tuple[list[EpisodeResult], str]:
     from lerobot.common.control_utils import predict_action
     from lerobot.utils.constants import OBS_STR
     from lerobot.utils.feature_utils import build_dataset_frame, hw_to_dataset_features
 
-    policy, preprocessor, postprocessor, policy_type = _load_policy(policy_path, device)
+    task_name = robot.config.task_name
+    policy, preprocessor, postprocessor, policy_type = _load_policy(
+        policy_path,
+        device,
+        temporal_ensemble_coeff=temporal_ensemble_coeff,
+    )
     obs_features = hw_to_dataset_features(robot.observation_features, OBS_STR)
     log_rerun = _get_rerun_logger(display_data)
 
@@ -236,8 +292,8 @@ def _evaluate_policy(
         preprocessor.reset()
         postprocessor.reset()
 
-        start_xy = robot.data.body("cube").xpos[:2].copy()
-        first_on_disk_s: float | None = None
+        start_xy = _primary_cube_xy(robot)
+        first_success_s: float | None = None
         video = VideoWriter(robot, video_dir / f"episode_{ep:02d}.mp4", robot.config.fps) if video_dir else None
 
         try:
@@ -261,13 +317,13 @@ def _evaluate_policy(
                     video.add()
                 if log_rerun is not None:
                     log_rerun(observation=obs, action=action)
-                if first_on_disk_s is None and is_episode_successful(robot.model, robot.data):
-                    first_on_disk_s = (step + 1) / robot.config.fps
+                if first_success_s is None and is_episode_successful(robot.model, robot.data, task_name):
+                    first_success_s = (step + 1) / robot.config.fps
         finally:
             if video is not None:
                 video.close()
 
-        result = _collect_episode_result(robot, ep, start_xy, first_on_disk_s)
+        result = _collect_episode_result(robot, ep, start_xy, first_success_s)
         results.append(result)
         print(_format_episode_line(result, num_episodes))
 
@@ -286,33 +342,45 @@ def _write_results_json(
     path: Path,
     *,
     mode: str,
+    task_name: str,
     policy: str | None,
     policy_type: str | None,
     seed: int,
     duration_s: float,
     results: list[EpisodeResult],
+    temporal_ensemble_coeff: float | None = None,
+    include_wrist_cam: bool = True,
 ) -> None:
     successes = sum(int(r.success) for r in results)
-    mean_dist = float(np.mean([r.final_distance_to_disk_m for r in results])) if results else 0.0
-    payload = {
+    mean_err = float(np.mean([r.final_error_m for r in results])) if results else 0.0
+    yaw_errors = [r.final_yaw_error_deg for r in results if r.final_yaw_error_deg is not None]
+    payload: dict[str, Any] = {
         "mode": mode,
+        "task_name": task_name,
         "policy": policy,
         "policy_type": policy_type,
+        "include_wrist_cam": include_wrist_cam,
+        "temporal_ensemble_coeff": temporal_ensemble_coeff,
         "seed": seed,
         "duration_s": duration_s,
         "num_episodes": len(results),
         "successes": successes,
         "success_rate": round(successes / max(1, len(results)), 4),
-        "mean_distance_to_disk_m": round(mean_dist, 4),
+        "mean_error_m": round(mean_err, 4),
+        "mean_distance_to_disk_m": round(mean_err, 4),
         "episodes": [r.to_dict() for r in results],
     }
+    if yaw_errors:
+        payload["mean_yaw_error_deg"] = round(float(np.mean(yaw_errors)), 2)
+
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2) + "\n")
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Batch evaluation on YAMSim pick-and-place.")
+    parser = argparse.ArgumentParser(description="Batch evaluation on YAMSim tasks.")
     parser.add_argument("--mode", choices=("expert", "policy"), default="expert")
+    parser.add_argument("--task-name", choices=SUPPORTED_TASKS, default="pick_cube")
     parser.add_argument(
         "--policy-path",
         type=str,
@@ -324,7 +392,18 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--fps", type=int, default=30)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", type=str, default=None, help="cuda, mps, or cpu (auto if omitted)")
-    parser.add_argument("--task", type=str, default=TASK_DESCRIPTION)
+    parser.add_argument("--task", type=str, default=None, help="Language task override")
+    parser.add_argument(
+        "--no-wrist-cam",
+        action="store_true",
+        help="Disable wrist camera in observations (for front-only ablation models).",
+    )
+    parser.add_argument(
+        "--temporal-ensemble-coeff",
+        type=float,
+        default=None,
+        help="Override ACT temporal_ensemble_coeff at inference time (sets n_action_steps=1).",
+    )
     parser.add_argument("--video-dir", type=Path, default=None, help="Save front-camera MP4 per episode")
     parser.add_argument("--results", type=Path, default=None, help="Save JSON summary to this path")
     parser.add_argument("--display-data", action="store_true", help="Stream cameras and actions to Rerun")
@@ -336,6 +415,9 @@ def main() -> None:
 
     args = _parse_args()
     init_logging()
+    task_name = validate_task_name(args.task_name)
+    task_prompt = args.task or default_task_description(task_name)
+    include_wrist_cam = not args.no_wrist_cam
     device = pick_device(args.device)
 
     if args.video_dir is not None:
@@ -344,9 +426,16 @@ def main() -> None:
     if args.display_data:
         from lerobot.utils.rerun_visualization import init_rerun
 
-        init_rerun(session_name="yam_eval")
+        init_rerun(session_name=f"yam_eval_{task_name}")
 
-    robot = YAMSim(YAMSimConfig(fps=args.fps, seed=args.seed))
+    robot = YAMSim(
+        YAMSimConfig(
+            task_name=task_name,
+            fps=args.fps,
+            seed=args.seed,
+            include_wrist_cam=include_wrist_cam,
+        )
+    )
     robot.connect()
     policy_type: str | None = None
     try:
@@ -366,9 +455,10 @@ def main() -> None:
                 args.num_episodes,
                 args.duration,
                 device,
-                task=args.task,
+                task=task_prompt,
                 video_dir=args.video_dir,
                 display_data=args.display_data,
+                temporal_ensemble_coeff=args.temporal_ensemble_coeff,
             )
     finally:
         robot.disconnect()
@@ -379,18 +469,23 @@ def main() -> None:
 
     successes = sum(int(r.success) for r in results)
     rate = 100.0 * successes / max(1, len(results))
-    mean_cm = float(np.mean([r.final_distance_to_disk_m for r in results])) * 100.0 if results else 0.0
-    print(f"\nResult: {successes}/{len(results)} ({rate:.1f}%) | mean dist={mean_cm:.2f} cm")
+    mean_cm = float(np.mean([r.final_error_m for r in results])) * 100.0 if results else 0.0
+    yaw_errors = [r.final_yaw_error_deg for r in results if r.final_yaw_error_deg is not None]
+    yaw_summary = f" | mean yaw={float(np.mean(yaw_errors)):.2f}°" if yaw_errors else ""
+    print(f"\nResult ({task_name}): {successes}/{len(results)} ({rate:.1f}%) | mean err={mean_cm:.2f} cm{yaw_summary}")
 
     if args.results is not None:
         _write_results_json(
             args.results,
             mode=args.mode,
+            task_name=task_name,
             policy=args.policy_path,
             policy_type=policy_type,
             seed=args.seed,
             duration_s=args.duration,
             results=results,
+            temporal_ensemble_coeff=args.temporal_ensemble_coeff,
+            include_wrist_cam=include_wrist_cam,
         )
         print(f"Saved JSON summary: {args.results}")
 

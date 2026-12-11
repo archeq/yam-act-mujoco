@@ -10,7 +10,11 @@ import subprocess
 
 REPO_URL = "https://github.com/google-deepmind/mujoco_menagerie.git"
 MODEL_SUBDIR = "i2rt_yam"
-SCENE_FILENAME = "pick_cube.xml"
+SCENES: tuple[tuple[str, str], ...] = (
+    ("scene.xml", "pick_cube.xml"),
+    ("scene_stack.xml", "stack_cubes.xml"),
+    ("scene_stack3.xml", "stack_cubes_3.xml"),
+)
 
 
 def project_root() -> Path:
@@ -42,12 +46,13 @@ def fetch_model() -> Path:
             check=True,
         )
 
-    src_scene = root / "yam_sim" / "scene.xml"
-    dst_scene = model_dir / SCENE_FILENAME
-    if src_scene.is_file():
-        shutil.copy2(src_scene, dst_scene)
+    for src_name, dst_name in SCENES:
+        src_scene = root / "yam_sim" / src_name
+        dst_scene = model_dir / dst_name
+        if src_scene.is_file():
+            shutil.copy2(src_scene, dst_scene)
 
-    return dst_scene
+    return model_dir / SCENES[0][1]
 
 
 if __name__ == "__main__":
