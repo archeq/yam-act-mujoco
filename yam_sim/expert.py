@@ -37,6 +37,8 @@ TARGET_GRIPPER_ROT = mink.SO3.from_matrix(BASE_GRIPPER_ROT_MATRIX)
 
 DAMPING = 1e-3
 IK_ITERATIONS = 100
+IK_POS_TOL = 1e-4
+IK_ROT_TOL = 1e-3
 GRIPPER_OPEN = 100.0
 GRIPPER_CLOSED = 0.0
 
@@ -228,6 +230,9 @@ class Expert:
         self.frame_task.set_target(target_pose)
         dt = 1.0
         for _ in range(IK_ITERATIONS):
+            err = self.frame_task.compute_error(self.mink_configuration)
+            if float(np.linalg.norm(err[:3])) < IK_POS_TOL and float(np.linalg.norm(err[3:])) < IK_ROT_TOL:
+                break
             velocity = mink.solve_ik(
                 self.mink_configuration,
                 [self.frame_task, self.posture_task],

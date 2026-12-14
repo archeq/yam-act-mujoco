@@ -14,8 +14,10 @@ from yam_sim.eval_batch import (
     pick_device,
 )
 from yam_sim.expert import Expert
+from yam_sim.record_auto import apply_dart_perturbation, step_dart_noise
 from yam_sim.robot import (
     ACTUATORS,
+    ARM_JOINTS,
     CUBE_POS_MAX,
     CUBE_POS_MIN,
     DEFAULT_SCENE,
@@ -251,3 +253,119 @@ def test_adaptive_stack_covers_all_five_modes() -> None:
         assert seen == {"disk_n1", "disk_n2", "disk_n3", "nodisk_n2", "nodisk_n3"}
     finally:
         robot.disconnect()
+
+
+def test_dart_noise_and_perturbation_immutability() -> None:
+    rng = np.random.default_rng(123)
+    zero = np.zeros(len(ARM_JOINTS), dtype=np.float64)
+    assert np.all(step_dart_noise(zero, rng, noise_std=0.0, ar_coeff=0.7) == 0.0)
+
+    prev = np.ones(len(ARM_JOINTS), dtype=np.float64)
+    prev_snapshot = prev.copy()
+    nxt = step_dart_noise(prev, rng, noise_std=0.8, ar_coeff=0.7)
+    assert np.array_equal(prev, prev_snapshot), "step_dart_noise must not mutate prev_noise"
+    assert nxt.shape == (len(ARM_JOINTS),)
+    assert np.all(np.isfinite(nxt))
+
+    q_clean = np.array([99.5, -99.5, 0.0, 10.0, -10.0, 5.0, 42.0], dtype=np.float64)
+    q_snapshot = q_clean.copy()
+    noise = np.array([5.0, -5.0, 1.0, -1.0, 0.5, -0.5], dtype=np.float64)
+    perturbed = apply_dart_perturbation(q_clean, noise)
+
+    assert np.array_equal(q_clean, q_snapshot), "apply_dart_perturbation must not mutate q_clean"
+    assert perturbed[0] == 100.0 and perturbed[1] == -100.0
+    assert perturbed[-1] == 42.0, "DART noise must leave gripper untouched"
+
+
+def test_adaptive_stack_weighted_modes_oversamples_three_cube_scenarios() -> None:
+    robot = YAMSim(
+        YAMSimConfig(
+            task_name="adaptive_stack",
+            width=64,
+            height=64,
+            weighted_modes=True,
+            seed=42,
+        )
+    )
+    robot.connect()
+    try:
+        counts: dict[str, int] = {}
+        trials = 120
+        for _ in range(trials):
+            robot.reset()
+            tag = adaptive_scenario_tag(robot.model, robot.data)
+            counts[tag] = counts.get(tag, 0) + 1
+
+        three_cube = counts.get("nodisk_n3", 0) + counts.get("disk_n3", 0)
+        assert three_cube > trials * 0.45, f"Expected >45% 3-cube episodes, got {counts}"
+        assert counts.get("nodisk_n3", 0) > counts.get("disk_n1", 0), f"Unexpected weights: {counts}"
+    finally:
+        robot.disconnect()
+
+
+def test_domain_randomization_varies_without_drift_and_expert_succeeds() -> None:
+    robot = YAMSim(
+        YAMSimConfig(
+            task_name="adaptive_stack",
+            width=64,
+            height=64,
+            fps=30,
+            domain_randomization=True,
+            seed=9,
+        )
+    )
+    robot.connect()
+    try:
+        cam_positions = []
+        cube_masses = []
+        expert = Expert(robot.model, fps=30, task_name="adaptive_stack")
+        successes = 0
+        trials = 5
+        for _ in range(trials):
+            robot.reset()
+            cam_positions.append(robot.model.cam_pos[robot._dr_front_cam_id].copy())
+            cube_masses.append(robot.model.body_mass[robot._dr_cube_body_ids[0]])
+
+            # Verify camera jitter stays bounded around nominal (no cumulative drift).
+            delta = np.abs(robot.model.cam_pos[robot._dr_front_cam_id] - robot._nom_cam_pos)
+            assert np.all(delta <= 0.015 + 1e-9)
+
+            trajectory = expert.plan_trajectory(robot.data)
+            for q_target in trajectory:
+                robot.send_action(q_to_dict(q_target))
+            successes += int(is_episode_successful(robot.model, robot.data, "adaptive_stack"))
+
+        assert not np.allclose(cam_positions[0], cam_positions[1])
+        assert not np.isclose(cube_masses[0], cube_masses[1])
+        assert successes == trials, f"Expected {trials}/{trials} DR successes, got {successes}"
+    finally:
+        robot.disconnect()
+
+    # Verify DR uses an independent RNG stream so seeded A/B evals share identical object layouts.
+    base = YAMSim(YAMSimConfig(task_name="adaptive_stack", width=64, height=64, seed=1000))
+    dr = YAMSim(
+        YAMSimConfig(
+            task_name="adaptive_stack",
+            width=64,
+            height=64,
+            seed=1000,
+            domain_randomization=True,
+        )
+    )
+    base.connect()
+    dr.connect()
+    try:
+        for _ in range(5):
+            base.reset()
+            dr.reset()
+            assert adaptive_scenario_tag(base.model, base.data) == adaptive_scenario_tag(
+                dr.model, dr.data
+            )
+            assert np.allclose(
+                base.data.qpos[base.obs_qposadr], dr.data.qpos[dr.obs_qposadr], atol=1e-9
+            )
+            for name in ("cube_red_1", "cube_red_2", "cube_red_3"):
+                assert np.allclose(base.data.body(name).xpos, dr.data.body(name).xpos, atol=1e-9)
+    finally:
+        base.disconnect()
+        dr.disconnect()

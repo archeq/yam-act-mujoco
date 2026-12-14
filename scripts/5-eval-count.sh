@@ -12,6 +12,7 @@
 #   --seed=1000                    seed of cube positions for reproducible comparison
 #   --temporal-ensemble-coeff=0.01 enable ACT temporal ensembling at eval time
 #   --no-wrist-cam                 disable wrist camera (front-only ablation)
+#   --domain-randomization         enable visual/physical Domain Randomization per reset
 #   --device=cpu                   force a device (default: cuda, then mps, then cpu)
 #   --display-data                 show the cameras live in Rerun
 set -euo pipefail

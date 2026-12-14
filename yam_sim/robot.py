@@ -63,10 +63,14 @@ RED3_POS_MAX = (0.41, 0.16)
 ADAPTIVE_NODISK_POS_MIN = (0.24, -0.14)
 ADAPTIVE_NODISK_POS_MAX = (0.40, 0.14)
 # Minimum anchor-distance gap between closest and 2nd-closest cube when no disk is shown.
-MIN_BASE_TIE_MARGIN = 0.025
+MIN_BASE_TIE_MARGIN = 0.035
 MIN_CUBE_SEPARATION = 0.095
 DISK_VISIBLE_Z = -0.009
 DISK_HIDDEN_Z = -1.0
+
+# Weighted sampling probabilities for ADAPTIVE_MODES during dataset collection:
+# (disk_n1, disk_n2, disk_n3, nodisk_n2, nodisk_n3) -> oversample hard 3-cube modes.
+ADAPTIVE_MODE_WEIGHTS_WEIGHTED: tuple[float, ...] = (0.10, 0.15, 0.25, 0.15, 0.35)
 
 
 def scene_path_for_task(task_name: str) -> Path:
@@ -184,6 +188,8 @@ class YAMSimConfig(RobotConfig):
     fps: int = 30
     seed: int | None = None
     include_wrist_cam: bool = True
+    weighted_modes: bool = False
+    domain_randomization: bool = False
 
     def resolved_scene_path(self) -> Path:
         if self.scene_path:
@@ -208,6 +214,7 @@ class YAMSim(Robot):
         self.config = config
         self.connected = False
         self.rng = np.random.default_rng(config.seed)
+        self.dr_rng = np.random.default_rng(None if config.seed is None else config.seed + 200_003)
         self.active_cameras: dict[str, str] = (
             dict(self.cameras) if config.include_wrist_cam else {"front": "front"}
         )
@@ -276,8 +283,68 @@ class YAMSim(Robot):
         self.mujoco_steps_per_action = round(1.0 / self.config.fps / self.model.opt.timestep)
         self.model.opt.timestep = 1.0 / self.config.fps / self.mujoco_steps_per_action
 
+        # Snapshot nominal visual/physics parameters so domain randomization never drifts.
+        self._dr_front_cam_id = int(self.model.camera("front").id)
+        self._dr_floor_mat_id = int(self.model.material("groundplane").id)
+        self._dr_cube_body_ids = [int(self.model.body(name).id) for name in cube_names]
+        self._dr_cube_geom_ids = [int(self.model.geom(name).id) for name in cube_names]
+        self._nom_light_pos = self.model.light_pos.copy()
+        self._nom_light_dir = self.model.light_dir.copy()
+        self._nom_light_diffuse = self.model.light_diffuse.copy()
+        self._nom_cam_pos = self.model.cam_pos[self._dr_front_cam_id].copy()
+        self._nom_floor_rgba = self.model.mat_rgba[self._dr_floor_mat_id].copy()
+        self._nom_cube_mass = self.model.body_mass[self._dr_cube_body_ids].copy()
+        self._nom_cube_inertia = self.model.body_inertia[self._dr_cube_body_ids].copy()
+        self._nom_cube_friction = self.model.geom_friction[self._dr_cube_geom_ids].copy()
+        self._nom_cube_rgba = self.model.geom_rgba[self._dr_cube_geom_ids].copy()
+
         self.connected = True
         self.reset()
+
+    def _apply_domain_randomization(self) -> None:
+        """Apply visual and physical domain randomization around nominal model parameters."""
+        if not self.config.domain_randomization:
+            return
+
+        # 1. Directional lighting position, direction (shadows), and brightness jitter.
+        if self.model.nlight > 0:
+            self.model.light_pos[0] = self._nom_light_pos[0] + self.dr_rng.uniform(
+                [-0.8, -0.8, -0.8], [0.8, 0.8, 0.8]
+            )
+            light_dir = self._nom_light_dir[0] + self.dr_rng.uniform(
+                [-0.35, -0.35, 0.0], [0.35, 0.35, 0.0]
+            )
+            self.model.light_dir[0] = light_dir / max(float(np.linalg.norm(light_dir)), 1e-6)
+            brightness = float(self.dr_rng.uniform(0.75, 1.25))
+            self.model.light_diffuse[0] = np.clip(self._nom_light_diffuse[0] * brightness, 0.2, 1.0)
+
+        # 2. Front camera extrinsics jitter (+/- 1.5 cm).
+        self.model.cam_pos[self._dr_front_cam_id] = self._nom_cam_pos + self.dr_rng.uniform(
+            -0.015, 0.015, size=3
+        )
+
+        # 3. Floor tint and subtle cube shade jitter.
+        floor_rgba = self._nom_floor_rgba.copy()
+        floor_rgba[:3] = np.clip(floor_rgba[:3] + self.dr_rng.uniform(-0.12, 0.12, size=3), 0.1, 1.0)
+        self.model.mat_rgba[self._dr_floor_mat_id] = floor_rgba
+
+        for idx, (body_id, geom_id) in enumerate(
+            zip(self._dr_cube_body_ids, self._dr_cube_geom_ids, strict=True)
+        ):
+            shade = float(self.dr_rng.uniform(0.85, 1.15))
+            rgba = self._nom_cube_rgba[idx].copy()
+            rgba[:3] = np.clip(rgba[:3] * shade, 0.05, 1.0)
+            self.model.geom_rgba[geom_id] = rgba
+
+            # 4. Cube mass + inertia (0.7x..1.4x) and sliding friction (0.75x..1.35x).
+            mass_scale = float(self.dr_rng.uniform(0.7, 1.4))
+            self.model.body_mass[body_id] = self._nom_cube_mass[idx] * mass_scale
+            self.model.body_inertia[body_id] = self._nom_cube_inertia[idx] * mass_scale
+            friction = self._nom_cube_friction[idx].copy()
+            friction[0] *= float(self.dr_rng.uniform(0.75, 1.35))
+            self.model.geom_friction[geom_id] = friction
+
+        mujoco.mj_setConst(self.model, self.data)
 
     def _reset_objects(self) -> None:
         """Randomize task objects (position and, for stacking tasks, random yaw orientation)."""
@@ -288,7 +355,13 @@ class YAMSim(Robot):
             return
 
         if self.config.task_name == "adaptive_stack":
-            has_disk, num_cubes = ADAPTIVE_MODES[int(self.rng.integers(0, len(ADAPTIVE_MODES)))]
+            if self.config.weighted_modes:
+                mode_idx = int(
+                    self.rng.choice(len(ADAPTIVE_MODES), p=ADAPTIVE_MODE_WEIGHTS_WEIGHTED)
+                )
+            else:
+                mode_idx = int(self.rng.integers(0, len(ADAPTIVE_MODES)))
+            has_disk, num_cubes = ADAPTIVE_MODES[mode_idx]
             disk_id = self.model.geom("target_red").id
             self.model.geom_pos[disk_id, 2] = DISK_VISIBLE_Z if has_disk else DISK_HIDDEN_Z
             self.model.geom_rgba[disk_id, 3] = 1.0 if has_disk else 0.0
@@ -331,6 +404,8 @@ class YAMSim(Robot):
 
     def reset(self) -> None:
         """Reset arm to Q_START (with both fingers synced) and randomize task objects."""
+        # Apply DR (and mj_setConst) before mj_resetData so qpos0 does not overwrite Q_START.
+        self._apply_domain_randomization()
         mujoco.mj_resetData(self.model, self.data)
         q_start_rad = convert_q_scaled_to_radians(self.model, q_start_array())
         self.data.qpos[self.obs_qposadr] = q_start_rad

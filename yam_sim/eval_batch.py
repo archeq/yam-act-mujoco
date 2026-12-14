@@ -389,6 +389,7 @@ def _write_results_json(
     results: list[EpisodeResult],
     temporal_ensemble_coeff: float | None = None,
     include_wrist_cam: bool = True,
+    domain_randomization: bool = False,
 ) -> None:
     successes = sum(int(r.success) for r in results)
     mean_err = float(np.mean([r.final_error_m for r in results])) if results else 0.0
@@ -399,6 +400,7 @@ def _write_results_json(
         "policy": policy,
         "policy_type": policy_type,
         "include_wrist_cam": include_wrist_cam,
+        "domain_randomization": domain_randomization,
         "temporal_ensemble_coeff": temporal_ensemble_coeff,
         "seed": seed,
         "duration_s": duration_s,
@@ -449,6 +451,11 @@ def _parse_args() -> argparse.Namespace:
         help="Disable wrist camera in observations (for front-only ablation models).",
     )
     parser.add_argument(
+        "--domain-randomization",
+        action="store_true",
+        help="Enable visual and physical Domain Randomization on every reset.",
+    )
+    parser.add_argument(
         "--temporal-ensemble-coeff",
         type=float,
         default=None,
@@ -484,6 +491,7 @@ def main() -> None:
             fps=args.fps,
             seed=args.seed,
             include_wrist_cam=include_wrist_cam,
+            domain_randomization=args.domain_randomization,
         )
     )
     robot.connect()
@@ -552,6 +560,7 @@ def main() -> None:
             results=results,
             temporal_ensemble_coeff=args.temporal_ensemble_coeff,
             include_wrist_cam=include_wrist_cam,
+            domain_randomization=args.domain_randomization,
         )
         print(f"Saved JSON summary: {args.results}")
 
