@@ -51,6 +51,9 @@ CUBE_POS_MAX = (0.40, 0.12)
 # Spawn rectangle and minimum separation (metres) for multi-cube stacking tasks.
 STACK_POS_MIN = (0.24, -0.15)
 STACK_POS_MAX = (0.39, 0.15)
+# Spawn rectangle for stack_red_3 (kept clear of target_red disk at (0.26, -0.17)).
+RED3_POS_MIN = (0.24, -0.05)
+RED3_POS_MAX = (0.41, 0.16)
 MIN_CUBE_SEPARATION = 0.095
 
 
@@ -242,11 +245,16 @@ class YAMSim(Robot):
             return
 
         cube_names = TASK_CUBE_BODIES[self.config.task_name]
+        pos_min, pos_max = (
+            (RED3_POS_MIN, RED3_POS_MAX)
+            if self.config.task_name == "stack_red_3"
+            else (STACK_POS_MIN, STACK_POS_MAX)
+        )
         positions = _sample_separated_xy(
             self.rng,
             len(cube_names),
-            STACK_POS_MIN,
-            STACK_POS_MAX,
+            pos_min,
+            pos_max,
             MIN_CUBE_SEPARATION,
         )
         for name, xy in zip(cube_names, positions, strict=True):

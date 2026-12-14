@@ -217,7 +217,7 @@ def test_yam_sim_front_only_camera_ablation() -> None:
         robot.disconnect()
 
 
-@pytest.mark.parametrize("task_name", ["stack_cubes", "stack_cubes_3"])
+@pytest.mark.parametrize("task_name", ["stack_cubes", "stack_cubes_3", "stack_red_3"])
 def test_stacking_expert_succeeds_with_random_yaw(task_name: str) -> None:
     robot = YAMSim(YAMSimConfig(task_name=task_name, width=64, height=64, fps=30, seed=11))
     robot.connect()

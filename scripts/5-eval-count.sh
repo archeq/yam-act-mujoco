@@ -19,6 +19,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CKPT="${1:-$ROOT/outputs/train/act-yam-pick-cube/checkpoints/last/pretrained_model}"
 TASK_NAME="${TASK:-pick_cube}"
+DEFAULT_DURATION=20
+if [ "$TASK_NAME" = "stack_red_3" ] || [ "$TASK_NAME" = "stack_cubes_3" ]; then
+    DEFAULT_DURATION=32
+fi
 shift $(( $# > 1 ? 1 : $# ))
 
 bash "$ROOT/scripts/0-fetch-model.sh" >/dev/null
@@ -43,7 +47,7 @@ exec uv run python -m yam_sim.eval_batch \
     --task-name="$TASK_NAME" \
     --policy-path="$CKPT" \
     --num-episodes=10 \
-    --duration=20 \
+    --duration="$DEFAULT_DURATION" \
     --seed=1000 \
     --video-dir="$OUT/videos" \
     --results="$OUT/results.json" \

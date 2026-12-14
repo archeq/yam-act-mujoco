@@ -5,26 +5,34 @@ from typing import Literal
 import mujoco
 import numpy as np
 
-TaskName = Literal["pick_cube", "stack_cubes", "stack_cubes_3"]
+TaskName = Literal["pick_cube", "stack_cubes", "stack_cubes_3", "stack_red_3"]
 
-SUPPORTED_TASKS: tuple[TaskName, ...] = ("pick_cube", "stack_cubes", "stack_cubes_3")
+SUPPORTED_TASKS: tuple[TaskName, ...] = (
+    "pick_cube",
+    "stack_cubes",
+    "stack_cubes_3",
+    "stack_red_3",
+)
 
 TASK_DESCRIPTIONS: dict[str, str] = {
     "pick_cube": "Pick up the red cube and put it on the green disk",
     "stack_cubes": "Pick up the red cube and stack it on top of the blue cube",
     "stack_cubes_3": "Stack the red cube on the blue cube, then stack the yellow cube on the red cube",
+    "stack_red_3": "Stack all three red cubes into a tower on the red disk",
 }
 
 TASK_SCENE_FILES: dict[str, str] = {
     "pick_cube": "pick_cube.xml",
     "stack_cubes": "stack_cubes.xml",
     "stack_cubes_3": "stack_cubes_3.xml",
+    "stack_red_3": "stack_red_3.xml",
 }
 
 TASK_CUBE_BODIES: dict[str, tuple[str, ...]] = {
     "pick_cube": ("cube",),
     "stack_cubes": ("cube_red", "cube_blue"),
     "stack_cubes_3": ("cube_red", "cube_blue", "cube_yellow"),
+    "stack_red_3": ("cube_red_1", "cube_red_2", "cube_red_3"),
 }
 
 # Backwards-compatible default description for the pick_cube baseline.
@@ -104,17 +112,58 @@ def is_stacked_on(
     return 0.85 * expected_dz <= dz <= 1.25 * expected_dz
 
 
+def body_to_geom_xy_distance(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    body_name: str,
+    geom_name: str,
+) -> float:
+    """Horizontal XY distance in metres from `body_name` to static `geom_name`."""
+    return float(np.linalg.norm(data.body(body_name).xpos[:2] - model.geom(geom_name).pos[:2]))
+
+
+def tower_height_on_disk(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    cube_bodies: tuple[str, ...],
+    disk_geom_name: str,
+) -> tuple[int, tuple[str, ...]]:
+    """Compute permutation-invariant tower height on `disk_geom_name` (0..len(cube_bodies))."""
+    ordered = tuple(sorted(cube_bodies, key=lambda name: float(data.body(name).xpos[2])))
+    disk_radius = float(model.geom(disk_geom_name).size[0])
+    bottom = ordered[0]
+    if not (
+        is_resting_on_floor(model, data, bottom)
+        and body_to_geom_xy_distance(model, data, bottom, disk_geom_name) < disk_radius
+    ):
+        return 0, ordered
+
+    height = 1
+    for lower, upper in zip(ordered, ordered[1:], strict=False):
+        if is_stacked_on(model, data, upper, lower):
+            height += 1
+        else:
+            break
+    return height, ordered
+
+
 def is_episode_successful(
     model: mujoco.MjModel,
     data: mujoco.MjData,
     task_name: str = "pick_cube",
 ) -> bool:
-    """Evaluate task success for `pick_cube`, `stack_cubes`, or `stack_cubes_3`."""
+    """Evaluate task success for any supported `yam_sim` task."""
     validated = validate_task_name(task_name)
     if validated == "pick_cube":
         disk_radius = float(model.geom("target").size[0])
         on_disk = cube_to_target_distance(model, data) < disk_radius
         return on_disk and is_resting_on_floor(model, data, "cube")
+
+    if validated == "stack_red_3":
+        height, _ = tower_height_on_disk(
+            model, data, TASK_CUBE_BODIES["stack_red_3"], "target_red"
+        )
+        return height == 3
 
     base_ok = is_resting_on_floor(model, data, "cube_blue")
     red_on_blue = is_stacked_on(model, data, "cube_red", "cube_blue")
@@ -129,7 +178,7 @@ def task_metrics(
     model: mujoco.MjModel,
     data: mujoco.MjData,
     task_name: str = "pick_cube",
-) -> dict[str, float | bool | None]:
+) -> dict[str, float | int | bool | None]:
     """Return structured diagnostic metrics for the given task state."""
     validated = validate_task_name(task_name)
     if validated == "pick_cube":
@@ -137,6 +186,26 @@ def task_metrics(
             "primary_error_m": cube_to_target_distance(model, data),
             "top_cube_z_m": float(data.body("cube").xpos[2]),
             "yaw_error_deg": None,
+            "tower_height": None,
+        }
+
+    if validated == "stack_red_3":
+        height, ordered = tower_height_on_disk(
+            model, data, TASK_CUBE_BODIES["stack_red_3"], "target_red"
+        )
+        bottom, middle, top = ordered
+        base_err = body_to_geom_xy_distance(model, data, bottom, "target_red")
+        mid_err = body_xy_distance(data, middle, bottom)
+        top_err = body_xy_distance(data, top, middle)
+        yaw_err = max(
+            yaw_alignment_error_deg(body_yaw(data, middle), body_yaw(data, bottom)),
+            yaw_alignment_error_deg(body_yaw(data, top), body_yaw(data, middle)),
+        )
+        return {
+            "primary_error_m": max(base_err, mid_err, top_err),
+            "top_cube_z_m": float(data.body(top).xpos[2]),
+            "yaw_error_deg": yaw_err,
+            "tower_height": height,
         }
 
     red_blue_xy = body_xy_distance(data, "cube_red", "cube_blue")
@@ -146,16 +215,20 @@ def task_metrics(
             "primary_error_m": red_blue_xy,
             "top_cube_z_m": float(data.body("cube_red").xpos[2]),
             "yaw_error_deg": red_blue_yaw,
+            "tower_height": 2 if is_episode_successful(model, data, "stack_cubes") else 1,
         }
 
     yellow_red_xy = body_xy_distance(data, "cube_yellow", "cube_red")
     yellow_red_yaw = yaw_alignment_error_deg(
         body_yaw(data, "cube_yellow"), body_yaw(data, "cube_red")
     )
+    stage1 = is_resting_on_floor(model, data, "cube_blue") and is_stacked_on(
+        model, data, "cube_red", "cube_blue"
+    )
+    stage2 = stage1 and is_stacked_on(model, data, "cube_yellow", "cube_red")
     return {
         "primary_error_m": max(red_blue_xy, yellow_red_xy),
         "top_cube_z_m": float(data.body("cube_yellow").xpos[2]),
         "yaw_error_deg": max(red_blue_yaw, yellow_red_yaw),
-        "stage1_red_on_blue": is_stacked_on(model, data, "cube_red", "cube_blue"),
-        "stage2_yellow_on_red": is_stacked_on(model, data, "cube_yellow", "cube_red"),
+        "tower_height": 3 if stage2 else (2 if stage1 else 1),
     }

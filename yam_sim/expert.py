@@ -12,7 +12,12 @@ from yam_sim.robot import (
     convert_q_radians_to_scaled,
     q_start_array,
 )
-from yam_sim.task import body_yaw, fold_cube_yaw, validate_task_name
+from yam_sim.task import (
+    TASK_CUBE_BODIES,
+    body_yaw,
+    fold_cube_yaw,
+    validate_task_name,
+)
 
 # Base top-down grasp orientation for YAM's grasp_site (world yaw = 0):
 # +z along fingertips -> -z world (straight down)
@@ -103,7 +108,33 @@ def _stack_transfer_waypoints(
     )
 
 
-def _waypoints_for_task(task_name: str) -> tuple[Waypoint, ...]:
+def _disk_stack_transfer_waypoints(
+    src_body: str,
+    disk_geom: str,
+    stack_level: int,
+) -> tuple[Waypoint, ...]:
+    """Build waypoints picking `src_body` at its yaw and stacking onto `disk_geom` at yaw=0."""
+    place_z = GRASP_Z_FLOOR_M + stack_level * CUBE_HEIGHT_M + PLACE_CLEARANCE_M
+    clearance_z = max(0.125, place_z + 0.075)
+    tag = f"d{stack_level}_{src_body}"
+    return (
+        Waypoint(f"{tag}_above_src", "body", src_body, clearance_z, GRIPPER_OPEN, 1.2, align_yaw=True),
+        Waypoint(f"{tag}_descend", "body", src_body, GRASP_Z_FLOOR_M, GRIPPER_OPEN, 0.85, align_yaw=True),
+        Waypoint(f"{tag}_close", "body", src_body, GRASP_Z_FLOOR_M, GRIPPER_CLOSED, 0.45, align_yaw=True),
+        Waypoint(f"{tag}_hold", "body", src_body, GRASP_Z_FLOOR_M, GRIPPER_CLOSED, 0.2, align_yaw=True),
+        Waypoint(f"{tag}_lift", "body", src_body, clearance_z, GRIPPER_CLOSED, 0.85, align_yaw=True),
+        Waypoint(f"{tag}_carry", "disk", disk_geom, clearance_z, GRIPPER_CLOSED, 1.3, align_yaw=False),
+        Waypoint(f"{tag}_lower", "disk", disk_geom, place_z, GRIPPER_CLOSED, 0.95, align_yaw=False),
+        Waypoint(f"{tag}_open", "disk", disk_geom, place_z, GRIPPER_OPEN, 0.45, align_yaw=False),
+        Waypoint(f"{tag}_retreat", "disk", disk_geom, clearance_z, GRIPPER_OPEN, 0.75, align_yaw=False),
+    )
+
+
+def _waypoints_for_task(
+    task_name: str,
+    model: mujoco.MjModel | None = None,
+    simulation_data: mujoco.MjData | None = None,
+) -> tuple[Waypoint, ...]:
     validated = validate_task_name(task_name)
     if validated == "pick_cube":
         return PICK_CUBE_WAYPOINTS
@@ -112,6 +143,21 @@ def _waypoints_for_task(task_name: str) -> tuple[Waypoint, ...]:
         Waypoint("home", "home", "", 0.0, GRIPPER_OPEN, 1.1),
         Waypoint("rest", "home", "", 0.0, GRIPPER_OPEN, 0.4),
     )
+    if validated == "stack_red_3":
+        cubes = list(TASK_CUBE_BODIES["stack_red_3"])
+        if model is not None and simulation_data is not None:
+            disk_xy = model.geom("target_red").pos[:2]
+            # Deterministic visual order: always pick the remaining red cube closest to the red disk.
+            cubes.sort(
+                key=lambda name: float(np.linalg.norm(simulation_data.body(name).xpos[:2] - disk_xy))
+            )
+        stages = tuple(
+            wp
+            for level, cube_name in enumerate(cubes)
+            for wp in _disk_stack_transfer_waypoints(cube_name, "target_red", stack_level=level)
+        )
+        return (*stages, *tail)
+
     stage1 = _stack_transfer_waypoints("cube_red", "cube_blue", stack_level=1)
     if validated == "stack_cubes":
         return (*stage1, *tail)
@@ -127,7 +173,6 @@ class Expert:
         self.model = model
         self.fps = fps
         self.task_name = validate_task_name(task_name)
-        self.waypoints = _waypoints_for_task(self.task_name)
 
         self.mink_configuration = mink.Configuration(model)
         self.frame_task = mink.FrameTask(
@@ -140,9 +185,6 @@ class Expert:
         self.limits = [mink.ConfigurationLimit(model)]
 
         self.obs_qposadr = [int(model.joint(name).qposadr[0]) for name in OBSERVED_JOINTS]
-        self.disk_xy = (
-            model.geom("target").pos[:2].copy() if self.task_name == "pick_cube" else None
-        )
         self.q_start = q_start_array()
 
     def _solve_diff_ik(self, target_pose: SE3) -> np.ndarray:
@@ -172,9 +214,7 @@ class Expert:
                 else TARGET_GRIPPER_ROT
             )
         elif waypoint.target_kind == "disk":
-            if self.disk_xy is None:
-                raise ValueError("Disk target requested on a scene without a target disk.")
-            translation_xy = self.disk_xy
+            translation_xy = self.model.geom(waypoint.target_name).pos[:2]
             rotation = TARGET_GRIPPER_ROT
         else:
             raise ValueError(f"Unsupported waypoint target_kind for IK: {waypoint.target_kind}")
@@ -206,9 +246,10 @@ class Expert:
         self.mink_configuration.update(simulation_data.qpos)
         self.posture_task.set_target(simulation_data.qpos.copy())
 
+        waypoints = _waypoints_for_task(self.task_name, self.model, simulation_data)
         segments: list[np.ndarray] = []
         q_current = self.q_start.copy()
-        for waypoint in self.waypoints:
+        for waypoint in waypoints:
             q_goal = self._calculate_q_goal(waypoint, simulation_data)
             segments.append(self._build_trajectory(q_current, q_goal, waypoint.duration))
             q_current = q_goal
