@@ -5,13 +5,20 @@ from typing import Literal
 import mujoco
 import numpy as np
 
-TaskName = Literal["pick_cube", "stack_cubes", "stack_cubes_3", "stack_red_3"]
+TaskName = Literal[
+    "pick_cube",
+    "stack_cubes",
+    "stack_cubes_3",
+    "stack_red_3",
+    "adaptive_stack",
+]
 
 SUPPORTED_TASKS: tuple[TaskName, ...] = (
     "pick_cube",
     "stack_cubes",
     "stack_cubes_3",
     "stack_red_3",
+    "adaptive_stack",
 )
 
 TASK_DESCRIPTIONS: dict[str, str] = {
@@ -19,6 +26,7 @@ TASK_DESCRIPTIONS: dict[str, str] = {
     "stack_cubes": "Pick up the red cube and stack it on top of the blue cube",
     "stack_cubes_3": "Stack the red cube on the blue cube, then stack the yellow cube on the red cube",
     "stack_red_3": "Stack all three red cubes into a tower on the red disk",
+    "adaptive_stack": "Stack all red cubes into a tower on the red disk if present, otherwise stack them onto each other",
 }
 
 TASK_SCENE_FILES: dict[str, str] = {
@@ -26,6 +34,7 @@ TASK_SCENE_FILES: dict[str, str] = {
     "stack_cubes": "stack_cubes.xml",
     "stack_cubes_3": "stack_cubes_3.xml",
     "stack_red_3": "stack_red_3.xml",
+    "adaptive_stack": "adaptive_stack.xml",
 }
 
 TASK_CUBE_BODIES: dict[str, tuple[str, ...]] = {
@@ -33,7 +42,20 @@ TASK_CUBE_BODIES: dict[str, tuple[str, ...]] = {
     "stack_cubes": ("cube_red", "cube_blue"),
     "stack_cubes_3": ("cube_red", "cube_blue", "cube_yellow"),
     "stack_red_3": ("cube_red_1", "cube_red_2", "cube_red_3"),
+    "adaptive_stack": ("cube_red_1", "cube_red_2", "cube_red_3"),
 }
+
+# Balanced (has_disk, num_cubes) modes for adaptive_stack.
+ADAPTIVE_MODES: tuple[tuple[bool, int], ...] = (
+    (True, 1),
+    (True, 2),
+    (True, 3),
+    (False, 2),
+    (False, 3),
+)
+
+# Cubes parked with x <= ACTIVE_CUBE_X_THRESHOLD are treated as inactive/hidden off-camera.
+ACTIVE_CUBE_X_THRESHOLD = -0.5
 
 # Backwards-compatible default description for the pick_cube baseline.
 TASK_DESCRIPTION = TASK_DESCRIPTIONS["pick_cube"]
@@ -147,6 +169,47 @@ def tower_height_on_disk(
     return height, ordered
 
 
+def disk_is_visible(model: mujoco.MjModel, disk_geom_name: str = "target_red") -> bool:
+    """Return True if the optional target disk is currently shown on the table."""
+    return bool(model.geom(disk_geom_name).rgba[3] > 0.5)
+
+
+def active_cube_bodies(
+    data: mujoco.MjData,
+    cube_bodies: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Return the subset of cube bodies currently placed in the active workspace."""
+    return tuple(
+        name for name in cube_bodies if float(data.body(name).xpos[0]) > ACTIVE_CUBE_X_THRESHOLD
+    )
+
+
+def adaptive_scenario_tag(model: mujoco.MjModel, data: mujoco.MjData) -> str:
+    """Return a concise scenario tag like 'disk_n2' or 'nodisk_n3' for adaptive_stack."""
+    prefix = "disk" if disk_is_visible(model) else "nodisk"
+    count = len(active_cube_bodies(data, TASK_CUBE_BODIES["adaptive_stack"]))
+    return f"{prefix}_n{count}"
+
+
+def tower_height_free(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    cube_bodies: tuple[str, ...],
+) -> tuple[int, tuple[str, ...]]:
+    """Compute permutation-invariant free-standing tower height (no target disk required)."""
+    ordered = tuple(sorted(cube_bodies, key=lambda name: float(data.body(name).xpos[2])))
+    if not ordered or not is_resting_on_floor(model, data, ordered[0]):
+        return 0, ordered
+
+    height = 1
+    for lower, upper in zip(ordered, ordered[1:], strict=False):
+        if is_stacked_on(model, data, upper, lower):
+            height += 1
+        else:
+            break
+    return height, ordered
+
+
 def is_episode_successful(
     model: mujoco.MjModel,
     data: mujoco.MjData,
@@ -165,6 +228,16 @@ def is_episode_successful(
         )
         return height == 3
 
+    if validated == "adaptive_stack":
+        active = active_cube_bodies(data, TASK_CUBE_BODIES["adaptive_stack"])
+        if not active:
+            return False
+        if disk_is_visible(model):
+            height, _ = tower_height_on_disk(model, data, active, "target_red")
+        else:
+            height, _ = tower_height_free(model, data, active)
+        return height == len(active)
+
     base_ok = is_resting_on_floor(model, data, "cube_blue")
     red_on_blue = is_stacked_on(model, data, "cube_red", "cube_blue")
     if validated == "stack_cubes":
@@ -178,7 +251,7 @@ def task_metrics(
     model: mujoco.MjModel,
     data: mujoco.MjData,
     task_name: str = "pick_cube",
-) -> dict[str, float | int | bool | None]:
+) -> dict[str, float | int | str | bool | None]:
     """Return structured diagnostic metrics for the given task state."""
     validated = validate_task_name(task_name)
     if validated == "pick_cube":
@@ -187,6 +260,41 @@ def task_metrics(
             "top_cube_z_m": float(data.body("cube").xpos[2]),
             "yaw_error_deg": None,
             "tower_height": None,
+            "target_height": None,
+            "scenario_tag": None,
+        }
+
+    if validated == "adaptive_stack":
+        active = active_cube_bodies(data, TASK_CUBE_BODIES["adaptive_stack"])
+        has_disk = disk_is_visible(model)
+        if has_disk:
+            height, ordered = tower_height_on_disk(model, data, active, "target_red")
+            errors = [body_to_geom_xy_distance(model, data, ordered[0], "target_red")]
+            errors.extend(
+                body_xy_distance(data, upper, lower)
+                for lower, upper in zip(ordered, ordered[1:], strict=False)
+            )
+            yaw_err = max(yaw_alignment_error_deg(body_yaw(data, name), 0.0) for name in ordered)
+        else:
+            height, ordered = tower_height_free(model, data, active)
+            errors = [
+                body_xy_distance(data, upper, lower)
+                for lower, upper in zip(ordered, ordered[1:], strict=False)
+            ] or [0.0]
+            yaw_err = max(
+                (
+                    yaw_alignment_error_deg(body_yaw(data, upper), body_yaw(data, lower))
+                    for lower, upper in zip(ordered, ordered[1:], strict=False)
+                ),
+                default=0.0,
+            )
+        return {
+            "primary_error_m": max(errors),
+            "top_cube_z_m": float(data.body(ordered[-1]).xpos[2]),
+            "yaw_error_deg": yaw_err,
+            "tower_height": height,
+            "target_height": len(active),
+            "scenario_tag": adaptive_scenario_tag(model, data),
         }
 
     if validated == "stack_red_3":
@@ -206,6 +314,8 @@ def task_metrics(
             "top_cube_z_m": float(data.body(top).xpos[2]),
             "yaw_error_deg": yaw_err,
             "tower_height": height,
+            "target_height": 3,
+            "scenario_tag": None,
         }
 
     red_blue_xy = body_xy_distance(data, "cube_red", "cube_blue")
@@ -216,6 +326,8 @@ def task_metrics(
             "top_cube_z_m": float(data.body("cube_red").xpos[2]),
             "yaw_error_deg": red_blue_yaw,
             "tower_height": 2 if is_episode_successful(model, data, "stack_cubes") else 1,
+            "target_height": 2,
+            "scenario_tag": None,
         }
 
     yellow_red_xy = body_xy_distance(data, "cube_yellow", "cube_red")
@@ -231,4 +343,6 @@ def task_metrics(
         "top_cube_z_m": float(data.body("cube_yellow").xpos[2]),
         "yaw_error_deg": max(red_blue_yaw, yellow_red_yaw),
         "tower_height": 3 if stage2 else (2 if stage1 else 1),
+        "target_height": 3,
+        "scenario_tag": None,
     }

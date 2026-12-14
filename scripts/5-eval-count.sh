@@ -20,7 +20,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CKPT="${1:-$ROOT/outputs/train/act-yam-pick-cube/checkpoints/last/pretrained_model}"
 TASK_NAME="${TASK:-pick_cube}"
 DEFAULT_DURATION=20
-if [ "$TASK_NAME" = "stack_red_3" ] || [ "$TASK_NAME" = "stack_cubes_3" ]; then
+if [ "$TASK_NAME" = "stack_red_3" ] || [ "$TASK_NAME" = "stack_cubes_3" ] || [ "$TASK_NAME" = "adaptive_stack" ]; then
     DEFAULT_DURATION=32
 fi
 shift $(( $# > 1 ? 1 : $# ))

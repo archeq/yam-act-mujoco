@@ -28,6 +28,7 @@ from yam_sim.robot import (
     q_to_dict,
 )
 from yam_sim.task import (
+    adaptive_scenario_tag,
     fold_cube_yaw,
     is_episode_successful,
     yaw_alignment_error_deg,
@@ -217,13 +218,13 @@ def test_yam_sim_front_only_camera_ablation() -> None:
         robot.disconnect()
 
 
-@pytest.mark.parametrize("task_name", ["stack_cubes", "stack_cubes_3", "stack_red_3"])
+@pytest.mark.parametrize("task_name", ["stack_cubes", "stack_cubes_3", "stack_red_3", "adaptive_stack"])
 def test_stacking_expert_succeeds_with_random_yaw(task_name: str) -> None:
     robot = YAMSim(YAMSimConfig(task_name=task_name, width=64, height=64, fps=30, seed=11))
     robot.connect()
     try:
         expert = Expert(robot.model, fps=30, task_name=task_name)
-        trials = 3
+        trials = 5 if task_name == "adaptive_stack" else 3
         successes = 0
         for _ in range(trials):
             robot.reset()
@@ -235,5 +236,18 @@ def test_stacking_expert_succeeds_with_random_yaw(task_name: str) -> None:
             successes += int(is_episode_successful(robot.model, robot.data, task_name))
 
         assert successes == trials, f"Expected {trials}/{trials} successes on {task_name}, got {successes}"
+    finally:
+        robot.disconnect()
+
+
+def test_adaptive_stack_covers_all_five_modes() -> None:
+    robot = YAMSim(YAMSimConfig(task_name="adaptive_stack", width=64, height=64, seed=0))
+    robot.connect()
+    try:
+        seen: set[str] = set()
+        for _ in range(40):
+            robot.reset()
+            seen.add(adaptive_scenario_tag(robot.model, robot.data))
+        assert seen == {"disk_n1", "disk_n2", "disk_n3", "nodisk_n2", "nodisk_n3"}
     finally:
         robot.disconnect()

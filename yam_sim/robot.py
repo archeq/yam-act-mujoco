@@ -9,7 +9,12 @@ import numpy as np
 from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.robots import Robot, RobotConfig
 
-from yam_sim.task import TASK_CUBE_BODIES, TASK_SCENE_FILES, validate_task_name
+from yam_sim.task import (
+    ADAPTIVE_MODES,
+    TASK_CUBE_BODIES,
+    TASK_SCENE_FILES,
+    validate_task_name,
+)
 
 # Six revolute arm joints plus the linear parallel gripper actuator.
 # LeRobot represents arm joints in [-100, 100] and gripper in [0, 100].
@@ -51,10 +56,17 @@ CUBE_POS_MAX = (0.40, 0.12)
 # Spawn rectangle and minimum separation (metres) for multi-cube stacking tasks.
 STACK_POS_MIN = (0.24, -0.15)
 STACK_POS_MAX = (0.39, 0.15)
-# Spawn rectangle for stack_red_3 (kept clear of target_red disk at (0.26, -0.17)).
+# Spawn rectangle for stack_red_3 and adaptive_stack (when disk is visible at (0.26, -0.17)).
 RED3_POS_MIN = (0.24, -0.05)
 RED3_POS_MAX = (0.41, 0.16)
+# Spawn rectangle for adaptive_stack when no disk is shown (full workspace).
+ADAPTIVE_NODISK_POS_MIN = (0.24, -0.14)
+ADAPTIVE_NODISK_POS_MAX = (0.40, 0.14)
+# Minimum anchor-distance gap between closest and 2nd-closest cube when no disk is shown.
+MIN_BASE_TIE_MARGIN = 0.025
 MIN_CUBE_SEPARATION = 0.095
+DISK_VISIBLE_Z = -0.009
+DISK_HIDDEN_Z = -1.0
 
 
 def scene_path_for_task(task_name: str) -> Path:
@@ -129,6 +141,37 @@ def _sample_separated_xy(
         if len(points) == count:
             return points
     raise RuntimeError(f"Failed to sample {count} separated cube positions after {max_attempts} tries.")
+
+
+def _sample_adaptive_nodisk_xy(
+    rng: np.random.Generator,
+    count: int,
+    anchor_xy: np.ndarray,
+    max_attempts: int = 500,
+) -> list[np.ndarray]:
+    """Sample separated cube positions with a clear unambiguous base cube closest to `anchor_xy`."""
+    for _ in range(max_attempts):
+        points = _sample_separated_xy(
+            rng, count, ADAPTIVE_NODISK_POS_MIN, ADAPTIVE_NODISK_POS_MAX, MIN_CUBE_SEPARATION
+        )
+        dists = sorted(float(np.linalg.norm(pt - anchor_xy)) for pt in points)
+        if len(dists) < 2 or (dists[1] - dists[0]) >= MIN_BASE_TIE_MARGIN:
+            return points
+    raise RuntimeError("Failed to sample unambiguous base cube positions for adaptive_stack.")
+
+
+def _set_cube_pose(data: mujoco.MjData, qpos_adr: int, xy: np.ndarray, yaw_rad: float) -> None:
+    """Place a freejoint cube at `xy` on the floor with Z-rotation `yaw_rad`."""
+    data.qpos[qpos_adr : qpos_adr + 2] = xy
+    data.qpos[qpos_adr + 2] = 0.01
+    half_yaw = 0.5 * yaw_rad
+    data.qpos[qpos_adr + 3 : qpos_adr + 7] = [np.cos(half_yaw), 0.0, 0.0, np.sin(half_yaw)]
+
+
+def _hide_cube_off_camera(data: mujoco.MjData, qpos_adr: int, slot_index: int) -> None:
+    """Park an inactive cube far behind the robot outside all camera fields of view."""
+    data.qpos[qpos_adr : qpos_adr + 3] = [-2.0 - 0.25 * slot_index, -2.0, 0.01]
+    data.qpos[qpos_adr + 3 : qpos_adr + 7] = [1.0, 0.0, 0.0, 0.0]
 
 
 @RobotConfig.register_subclass("yam_sim")
@@ -244,6 +287,30 @@ class YAMSim(Robot):
             )
             return
 
+        if self.config.task_name == "adaptive_stack":
+            has_disk, num_cubes = ADAPTIVE_MODES[int(self.rng.integers(0, len(ADAPTIVE_MODES)))]
+            disk_id = self.model.geom("target_red").id
+            self.model.geom_pos[disk_id, 2] = DISK_VISIBLE_Z if has_disk else DISK_HIDDEN_Z
+            self.model.geom_rgba[disk_id, 3] = 1.0 if has_disk else 0.0
+
+            cube_names = TASK_CUBE_BODIES["adaptive_stack"]
+            if has_disk:
+                positions = _sample_separated_xy(
+                    self.rng, num_cubes, RED3_POS_MIN, RED3_POS_MAX, MIN_CUBE_SEPARATION
+                )
+            else:
+                anchor_xy = self.model.geom_pos[disk_id, :2].copy()
+                positions = _sample_adaptive_nodisk_xy(self.rng, num_cubes, anchor_xy)
+
+            for idx, name in enumerate(cube_names):
+                adr = self.cube_qposadrs[name]
+                if idx < num_cubes:
+                    yaw = float(self.rng.uniform(-np.pi, np.pi))
+                    _set_cube_pose(self.data, adr, positions[idx], yaw)
+                else:
+                    _hide_cube_off_camera(self.data, adr, idx)
+            return
+
         cube_names = TASK_CUBE_BODIES[self.config.task_name]
         pos_min, pos_max = (
             (RED3_POS_MIN, RED3_POS_MAX)
@@ -259,10 +326,8 @@ class YAMSim(Robot):
         )
         for name, xy in zip(cube_names, positions, strict=True):
             adr = self.cube_qposadrs[name]
-            self.data.qpos[adr : adr + 2] = xy
             yaw = float(self.rng.uniform(-np.pi, np.pi))
-            half_yaw = 0.5 * yaw
-            self.data.qpos[adr + 3 : adr + 7] = [np.cos(half_yaw), 0.0, 0.0, np.sin(half_yaw)]
+            _set_cube_pose(self.data, adr, xy, yaw)
 
     def reset(self) -> None:
         """Reset arm to Q_START (with both fingers synced) and randomize task objects."""

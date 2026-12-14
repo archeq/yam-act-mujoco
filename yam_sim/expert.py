@@ -14,7 +14,9 @@ from yam_sim.robot import (
 )
 from yam_sim.task import (
     TASK_CUBE_BODIES,
+    active_cube_bodies,
     body_yaw,
+    disk_is_visible,
     fold_cube_yaw,
     validate_task_name,
 )
@@ -143,6 +145,40 @@ def _waypoints_for_task(
         Waypoint("home", "home", "", 0.0, GRIPPER_OPEN, 1.1),
         Waypoint("rest", "home", "", 0.0, GRIPPER_OPEN, 0.4),
     )
+    if validated == "adaptive_stack":
+        if model is None or simulation_data is None:
+            raise ValueError("adaptive_stack waypoint planning requires model and simulation_data.")
+        active = list(active_cube_bodies(simulation_data, TASK_CUBE_BODIES["adaptive_stack"]))
+        anchor_xy = model.geom("target_red").pos[:2]
+        active.sort(
+            key=lambda name: float(np.linalg.norm(simulation_data.body(name).xpos[:2] - anchor_xy))
+        )
+        # Longer rest at home so the policy learns a stable stop condition for variable N.
+        adaptive_tail = (
+            Waypoint("home", "home", "", 0.0, GRIPPER_OPEN, 1.1),
+            Waypoint("rest", "home", "", 0.0, GRIPPER_OPEN, 1.5),
+        )
+        if disk_is_visible(model):
+            stages = tuple(
+                wp
+                for level, cube_name in enumerate(active)
+                for wp in _disk_stack_transfer_waypoints(cube_name, "target_red", stack_level=level)
+            )
+            return (*stages, *adaptive_tail)
+
+        base_cube = active[0]
+        base_xy = simulation_data.body(base_cube).xpos[:2]
+        remaining = sorted(
+            active[1:],
+            key=lambda name: float(np.linalg.norm(simulation_data.body(name).xpos[:2] - base_xy)),
+        )
+        stages = tuple(
+            wp
+            for level, cube_name in enumerate(remaining, start=1)
+            for wp in _stack_transfer_waypoints(cube_name, base_cube, stack_level=level)
+        )
+        return (*stages, *adaptive_tail)
+
     if validated == "stack_red_3":
         cubes = list(TASK_CUBE_BODIES["stack_red_3"])
         if model is not None and simulation_data is not None:

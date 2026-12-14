@@ -4,8 +4,8 @@
 # Usage:
 #   bash scripts/2-record_auto.sh <hf-user>/<dataset-name> [num-episodes] [extra args...]
 #
-# Select task via TASK env var (pick_cube | stack_cubes | stack_cubes_3 | stack_red_3), e.g.:
-#   TASK=stack_red_3 bash scripts/2-record_auto.sh archeq/yam-stack-red-3 150 --dataset.push_to_hub=true
+# Select task via TASK env var (pick_cube | stack_cubes | stack_cubes_3 | stack_red_3 | adaptive_stack), e.g.:
+#   TASK=adaptive_stack bash scripts/2-record_auto.sh <hf-user>/yam-adaptive-stack 300 --dataset.push_to_hub=true
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -27,8 +27,11 @@ case "$TASK_NAME" in
     stack_red_3)
         SINGLE_TASK="Stack all three red cubes into a tower on the red disk"
         ;;
+    adaptive_stack)
+        SINGLE_TASK="Stack all red cubes into a tower on the red disk if present, otherwise stack them onto each other"
+        ;;
     *)
-        echo "Unknown TASK=$TASK_NAME (use pick_cube, stack_cubes, stack_cubes_3, or stack_red_3)" >&2
+        echo "Unknown TASK=$TASK_NAME (use pick_cube, stack_cubes, stack_cubes_3, stack_red_3, or adaptive_stack)" >&2
         exit 1
         ;;
 esac

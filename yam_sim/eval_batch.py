@@ -63,6 +63,8 @@ class EpisodeResult:
     first_success_s: float | None
     final_yaw_error_deg: float | None = None
     tower_height: int | None = None
+    target_height: int | None = None
+    scenario_tag: str | None = None
 
     @property
     def final_distance_to_disk_m(self) -> float:
@@ -91,6 +93,10 @@ class EpisodeResult:
             payload["final_yaw_error_deg"] = round(self.final_yaw_error_deg, 2)
         if self.tower_height is not None:
             payload["tower_height"] = self.tower_height
+        if self.target_height is not None:
+            payload["target_height"] = self.target_height
+        if self.scenario_tag is not None:
+            payload["scenario_tag"] = self.scenario_tag
         return payload
 
 
@@ -158,6 +164,8 @@ def _collect_episode_result(
     q_scaled = convert_q_radians_to_scaled(robot.model, robot.data.qpos[robot.obs_qposadr])
     yaw_err = metrics["yaw_error_deg"]
     tower_h = metrics.get("tower_height")
+    target_h = metrics.get("target_height")
+    scenario = metrics.get("scenario_tag")
     return EpisodeResult(
         episode=episode_idx,
         success=ok,
@@ -168,19 +176,27 @@ def _collect_episode_result(
         first_success_s=first_success_s,
         final_yaw_error_deg=float(yaw_err) if yaw_err is not None else None,
         tower_height=int(tower_h) if tower_h is not None else None,
+        target_height=int(target_h) if target_h is not None else None,
+        scenario_tag=str(scenario) if scenario is not None else None,
     )
 
 
 def _format_episode_line(result: EpisodeResult, total: int) -> str:
     status = "OK  " if result.success else "FAIL"
+    scenario_part = f" [{result.scenario_tag:9s}]" if result.scenario_tag else ""
     yaw_part = (
         f" | yaw={result.final_yaw_error_deg:.1f}°"
         if result.final_yaw_error_deg is not None
         else ""
     )
-    tower_part = f" | tower={result.tower_height}" if result.tower_height is not None else ""
+    if result.tower_height is not None and result.target_height is not None:
+        tower_part = f" | tower={result.tower_height}/{result.target_height}"
+    elif result.tower_height is not None:
+        tower_part = f" | tower={result.tower_height}"
+    else:
+        tower_part = ""
     return (
-        f"Episode {result.episode + 1:02d}/{total}: {status} | "
+        f"Episode {result.episode + 1:02d}/{total}:{scenario_part} {status} | "
         f"err={result.final_error_m * 100:.2f} cm | "
         f"z={result.final_cube_z_m * 100:.2f} cm{yaw_part}{tower_part} | "
         f"gripper={result.final_gripper_pos:.1f}"
@@ -344,6 +360,23 @@ def _get_rerun_logger(display_data: bool) -> Any | None:
     return log_rerun_data
 
 
+def _summarize_by_scenario(results: list[EpisodeResult]) -> dict[str, dict[str, Any]]:
+    grouped: dict[str, list[EpisodeResult]] = {}
+    for item in results:
+        if item.scenario_tag:
+            grouped.setdefault(item.scenario_tag, []).append(item)
+    summary: dict[str, dict[str, Any]] = {}
+    for tag in sorted(grouped):
+        items = grouped[tag]
+        ok = sum(int(r.success) for r in items)
+        summary[tag] = {
+            "successes": ok,
+            "total": len(items),
+            "success_rate": round(ok / len(items), 4),
+        }
+    return summary
+
+
 def _write_results_json(
     path: Path,
     *,
@@ -385,6 +418,10 @@ def _write_results_json(
         payload["tower_ge_1"] = sum(h >= 1 for h in heights)
         payload["tower_ge_2"] = sum(h >= 2 for h in heights)
         payload["tower_ge_3"] = sum(h >= 3 for h in heights)
+
+    by_scenario = _summarize_by_scenario(results)
+    if by_scenario:
+        payload["by_scenario"] = by_scenario
 
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2) + "\n")
@@ -496,6 +533,12 @@ def main() -> None:
         f"\nResult ({task_name}): {successes}/{len(results)} ({rate:.1f}%) | "
         f"mean err={mean_cm:.2f} cm{yaw_summary}{tower_summary}"
     )
+    by_scenario = _summarize_by_scenario(results)
+    for tag, stats in by_scenario.items():
+        print(
+            f"  {tag:10s}: {stats['successes']}/{stats['total']} "
+            f"({stats['success_rate'] * 100:.1f}%)"
+        )
 
     if args.results is not None:
         _write_results_json(
