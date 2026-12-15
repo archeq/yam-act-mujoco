@@ -71,7 +71,6 @@ SORT_STACK_MIN_SEPARATION = 0.085
 # reach ~7 cm sideways from grasp_site, so a cube picked closer than this to a disk would
 # let the fingers hit a (partially) built tower on it.
 SORT_STACK_DISK_CLEARANCE = 0.105
-SORT_STACK_DISK_XY: tuple[tuple[float, float], ...] = ((0.26, -0.18), (0.26, 0.18))
 # Minimum anchor-distance gap between closest and 2nd-closest cube when no disk is shown.
 MIN_BASE_TIE_MARGIN = 0.035
 MIN_CUBE_SEPARATION = 0.095
