@@ -220,9 +220,13 @@ def _load_policy(
     policy_path: str,
     device: torch.device,
     temporal_ensemble_coeff: float | None = None,
+    n_action_steps: int | None = None,
 ) -> tuple[Any, Any, Any, str]:
     from lerobot.configs import PreTrainedConfig
     from lerobot.policies import get_policy_class, make_pre_post_processors
+
+    if temporal_ensemble_coeff is not None and n_action_steps is not None and n_action_steps != 1:
+        raise ValueError("--n-action-steps cannot be combined with --temporal-ensemble-coeff (which forces 1).")
 
     policy_cfg = PreTrainedConfig.from_pretrained(policy_path)
     policy_cfg.pretrained_path = policy_path
@@ -231,6 +235,11 @@ def _load_policy(
         policy_cfg.temporal_ensemble_coeff = temporal_ensemble_coeff
         if hasattr(policy_cfg, "n_action_steps"):
             policy_cfg.n_action_steps = 1
+    elif n_action_steps is not None and hasattr(policy_cfg, "n_action_steps"):
+        chunk_size = getattr(policy_cfg, "chunk_size", n_action_steps)
+        if not 1 <= n_action_steps <= chunk_size:
+            raise ValueError(f"--n-action-steps must be between 1 and chunk_size ({chunk_size}), got {n_action_steps}.")
+        policy_cfg.n_action_steps = n_action_steps
 
     policy = get_policy_class(policy_cfg.type).from_pretrained(policy_path, config=policy_cfg)
     policy.to(device).eval()
@@ -241,11 +250,12 @@ def _load_policy(
         preprocessor_overrides={"device_processor": {"device": device.type}},
     )
     logger.info(
-        "Loaded policy %s from %s on %s (temporal_ensemble_coeff=%s).",
+        "Loaded policy %s from %s on %s (temporal_ensemble_coeff=%s, n_action_steps=%s).",
         policy_cfg.type,
         policy_path,
         device,
         getattr(policy_cfg, "temporal_ensemble_coeff", None),
+        getattr(policy_cfg, "n_action_steps", None),
     )
     return policy, preprocessor, postprocessor, str(policy_cfg.type)
 
@@ -304,6 +314,7 @@ def _evaluate_policy(
     video_dir: Path | None = None,
     display_data: bool = False,
     temporal_ensemble_coeff: float | None = None,
+    n_action_steps: int | None = None,
 ) -> tuple[list[EpisodeResult], str]:
     from lerobot.common.control_utils import predict_action
     from lerobot.utils.constants import OBS_STR
@@ -314,6 +325,7 @@ def _evaluate_policy(
         policy_path,
         device,
         temporal_ensemble_coeff=temporal_ensemble_coeff,
+        n_action_steps=n_action_steps,
     )
     obs_features = hw_to_dataset_features(robot.observation_features, OBS_STR)
     log_rerun = _get_rerun_logger(display_data)
@@ -401,6 +413,7 @@ def _write_results_json(
     duration_s: float,
     results: list[EpisodeResult],
     temporal_ensemble_coeff: float | None = None,
+    n_action_steps: int | None = None,
     include_wrist_cam: bool = True,
     domain_randomization: bool = False,
 ) -> None:
@@ -415,6 +428,7 @@ def _write_results_json(
         "include_wrist_cam": include_wrist_cam,
         "domain_randomization": domain_randomization,
         "temporal_ensemble_coeff": temporal_ensemble_coeff,
+        "n_action_steps": n_action_steps,
         "seed": seed,
         "duration_s": duration_s,
         "num_episodes": len(results),
@@ -482,6 +496,12 @@ def _parse_args() -> argparse.Namespace:
         default=None,
         help="Override ACT temporal_ensemble_coeff at inference time (sets n_action_steps=1).",
     )
+    parser.add_argument(
+        "--n-action-steps",
+        type=int,
+        default=None,
+        help="Override policy n_action_steps at inference time (e.g. 25 or 50 for faster replanning).",
+    )
     parser.add_argument("--video-dir", type=Path, default=None, help="Save front-camera MP4 per episode")
     parser.add_argument("--results", type=Path, default=None, help="Save JSON summary to this path")
     parser.add_argument("--display-data", action="store_true", help="Stream cameras and actions to Rerun")
@@ -538,6 +558,7 @@ def main() -> None:
                 video_dir=args.video_dir,
                 display_data=args.display_data,
                 temporal_ensemble_coeff=args.temporal_ensemble_coeff,
+                n_action_steps=args.n_action_steps,
             )
     finally:
         robot.disconnect()
@@ -590,6 +611,7 @@ def main() -> None:
             duration_s=args.duration,
             results=results,
             temporal_ensemble_coeff=args.temporal_ensemble_coeff,
+            n_action_steps=args.n_action_steps,
             include_wrist_cam=include_wrist_cam,
             domain_randomization=args.domain_randomization,
         )
