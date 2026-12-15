@@ -19,7 +19,8 @@ for pair in \
     "scene_stack.xml:stack_cubes.xml" \
     "scene_stack3.xml:stack_cubes_3.xml" \
     "scene_stack_red3.xml:stack_red_3.xml" \
-    "scene_adaptive_stack.xml:adaptive_stack.xml"; do
+    "scene_adaptive_stack.xml:adaptive_stack.xml" \
+    "scene_sort_stack.xml:sort_stack.xml"; do
     src="${pair%%:*}"
     dst="${pair##*:}"
     if [ -f "$ROOT/yam_sim/$src" ]; then

@@ -21,6 +21,10 @@ from yam_sim.robot import (
     CUBE_POS_MAX,
     CUBE_POS_MIN,
     DEFAULT_SCENE,
+    SORT_STACK_DISK_CLEARANCE,
+    SORT_STACK_MIN_SEPARATION,
+    SORT_STACK_POS_MAX,
+    SORT_STACK_POS_MIN,
     YAMSim,
     YAMSimConfig,
     clip_q,
@@ -30,6 +34,7 @@ from yam_sim.robot import (
     q_to_dict,
 )
 from yam_sim.task import (
+    TASK_CUBE_BODIES,
     adaptive_scenario_tag,
     fold_cube_yaw,
     is_episode_successful,
@@ -220,7 +225,9 @@ def test_yam_sim_front_only_camera_ablation() -> None:
         robot.disconnect()
 
 
-@pytest.mark.parametrize("task_name", ["stack_cubes", "stack_cubes_3", "stack_red_3", "adaptive_stack"])
+@pytest.mark.parametrize(
+    "task_name", ["stack_cubes", "stack_cubes_3", "stack_red_3", "adaptive_stack", "sort_stack"]
+)
 def test_stacking_expert_succeeds_with_random_yaw(task_name: str) -> None:
     robot = YAMSim(YAMSimConfig(task_name=task_name, width=64, height=64, fps=30, seed=11))
     robot.connect()
@@ -238,6 +245,28 @@ def test_stacking_expert_succeeds_with_random_yaw(task_name: str) -> None:
             successes += int(is_episode_successful(robot.model, robot.data, task_name))
 
         assert successes == trials, f"Expected {trials}/{trials} successes on {task_name}, got {successes}"
+    finally:
+        robot.disconnect()
+
+
+def test_sort_stack_reset_spawns_separated_cubes_clear_of_disks() -> None:
+    robot = YAMSim(YAMSimConfig(task_name="sort_stack", width=32, height=32, seed=3))
+    robot.connect()
+    try:
+        disks = np.array(
+            [robot.model.geom(name).pos[:2] for name in ("target_red", "target_green")]
+        )
+        cube_names = TASK_CUBE_BODIES["sort_stack"]
+        assert len(cube_names) == 6
+        for _ in range(200):
+            robot.reset()
+            xy = np.array([robot.data.body(name).xpos[:2] for name in cube_names])
+            assert np.all(xy >= np.array(SORT_STACK_POS_MIN) - 1e-9)
+            assert np.all(xy <= np.array(SORT_STACK_POS_MAX) + 1e-9)
+            pairwise = np.linalg.norm(xy[:, None, :] - xy[None, :, :], axis=-1)
+            assert np.min(pairwise[np.triu_indices(6, k=1)]) >= SORT_STACK_MIN_SEPARATION - 1e-9
+            to_disks = np.linalg.norm(xy[:, None, :] - disks[None, :, :], axis=-1)
+            assert np.min(to_disks) >= SORT_STACK_DISK_CLEARANCE - 1e-9
     finally:
         robot.disconnect()
 

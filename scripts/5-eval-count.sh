@@ -23,6 +23,9 @@ TASK_NAME="${TASK:-pick_cube}"
 DEFAULT_DURATION=20
 if [ "$TASK_NAME" = "stack_red_3" ] || [ "$TASK_NAME" = "stack_cubes_3" ] || [ "$TASK_NAME" = "adaptive_stack" ]; then
     DEFAULT_DURATION=32
+elif [ "$TASK_NAME" = "sort_stack" ]; then
+    # 6-cube expert episode lasts ~45 s.
+    DEFAULT_DURATION=55
 fi
 shift $(( $# > 1 ? 1 : $# ))
 

@@ -13,6 +13,7 @@ from yam_sim.robot import (
     q_start_array,
 )
 from yam_sim.task import (
+    SORT_STACK_GROUPS,
     TASK_CUBE_BODIES,
     active_cube_bodies,
     body_yaw,
@@ -180,6 +181,29 @@ def _waypoints_for_task(
             for wp in _stack_transfer_waypoints(cube_name, base_cube, stack_level=level)
         )
         return (*stages, *adaptive_tail)
+
+    if validated == "sort_stack":
+        if model is None or simulation_data is None:
+            raise ValueError("sort_stack waypoint planning requires model and simulation_data.")
+        stages_list: list[Waypoint] = []
+        # Red tower first, then green; within a colour always pick the remaining cube
+        # closest to its matching disk (deterministic visual order for identical cubes).
+        for disk_geom, group in SORT_STACK_GROUPS:
+            disk_xy = model.geom(disk_geom).pos[:2]
+            ordered = sorted(
+                group,
+                key=lambda name: float(np.linalg.norm(simulation_data.body(name).xpos[:2] - disk_xy)),
+            )
+            for level, cube_name in enumerate(ordered):
+                stages_list.extend(
+                    _disk_stack_transfer_waypoints(cube_name, disk_geom, stack_level=level)
+                )
+        # Longer rest at home so the policy learns a stable stop after both towers.
+        sort_tail = (
+            Waypoint("home", "home", "", 0.0, GRIPPER_OPEN, 1.1),
+            Waypoint("rest", "home", "", 0.0, GRIPPER_OPEN, 1.5),
+        )
+        return (*stages_list, *sort_tail)
 
     if validated == "stack_red_3":
         cubes = list(TASK_CUBE_BODIES["stack_red_3"])

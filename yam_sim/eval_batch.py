@@ -1,7 +1,8 @@
 """Batch evaluation of a trained LeRobot policy or the scripted expert on YAMSim.
 
-Supports `pick_cube`, `stack_cubes` (2-cube 6-DoF yaw-aligned stacking), and
-`stack_cubes_3` (3-cube tower). Works with any LeRobot policy architecture (ACT,
+Supports `pick_cube`, `stack_cubes` (2-cube 6-DoF yaw-aligned stacking),
+`stack_cubes_3` (3-cube tower), `stack_red_3`, `adaptive_stack`, and `sort_stack`
+(red and green towers on matching disks). Works with any LeRobot policy architecture (ACT,
 Diffusion, SmolVLA, etc.) from a local checkpoint directory or HF Hub repo ID.
 
 Usage:
@@ -65,6 +66,8 @@ class EpisodeResult:
     tower_height: int | None = None
     target_height: int | None = None
     scenario_tag: str | None = None
+    red_tower_height: int | None = None
+    green_tower_height: int | None = None
 
     @property
     def final_distance_to_disk_m(self) -> float:
@@ -97,6 +100,10 @@ class EpisodeResult:
             payload["target_height"] = self.target_height
         if self.scenario_tag is not None:
             payload["scenario_tag"] = self.scenario_tag
+        if self.red_tower_height is not None:
+            payload["red_tower_height"] = self.red_tower_height
+        if self.green_tower_height is not None:
+            payload["green_tower_height"] = self.green_tower_height
         return payload
 
 
@@ -166,6 +173,8 @@ def _collect_episode_result(
     tower_h = metrics.get("tower_height")
     target_h = metrics.get("target_height")
     scenario = metrics.get("scenario_tag")
+    red_h = metrics.get("red_tower_height")
+    green_h = metrics.get("green_tower_height")
     return EpisodeResult(
         episode=episode_idx,
         success=ok,
@@ -178,6 +187,8 @@ def _collect_episode_result(
         tower_height=int(tower_h) if tower_h is not None else None,
         target_height=int(target_h) if target_h is not None else None,
         scenario_tag=str(scenario) if scenario is not None else None,
+        red_tower_height=int(red_h) if red_h is not None else None,
+        green_tower_height=int(green_h) if green_h is not None else None,
     )
 
 
@@ -195,6 +206,8 @@ def _format_episode_line(result: EpisodeResult, total: int) -> str:
         tower_part = f" | tower={result.tower_height}"
     else:
         tower_part = ""
+    if result.red_tower_height is not None and result.green_tower_height is not None:
+        tower_part += f" (red={result.red_tower_height} green={result.green_tower_height})"
     return (
         f"Episode {result.episode + 1:02d}/{total}:{scenario_part} {status} | "
         f"err={result.final_error_m * 100:.2f} cm | "
@@ -421,6 +434,14 @@ def _write_results_json(
         payload["tower_ge_2"] = sum(h >= 2 for h in heights)
         payload["tower_ge_3"] = sum(h >= 3 for h in heights)
 
+    red_heights = [r.red_tower_height for r in results if r.red_tower_height is not None]
+    green_heights = [r.green_tower_height for r in results if r.green_tower_height is not None]
+    if red_heights and green_heights:
+        payload["mean_red_tower_height"] = round(float(np.mean(red_heights)), 2)
+        payload["mean_green_tower_height"] = round(float(np.mean(green_heights)), 2)
+        payload["red_tower_complete"] = sum(h >= 3 for h in red_heights)
+        payload["green_tower_complete"] = sum(h >= 3 for h in green_heights)
+
     by_scenario = _summarize_by_scenario(results)
     if by_scenario:
         payload["by_scenario"] = by_scenario
@@ -541,6 +562,16 @@ def main() -> None:
         f"\nResult ({task_name}): {successes}/{len(results)} ({rate:.1f}%) | "
         f"mean err={mean_cm:.2f} cm{yaw_summary}{tower_summary}"
     )
+    red_heights = [r.red_tower_height for r in results if r.red_tower_height is not None]
+    green_heights = [r.green_tower_height for r in results if r.green_tower_height is not None]
+    if red_heights and green_heights:
+        print(
+            f"  red tower complete: {sum(h >= 3 for h in red_heights)}/{len(red_heights)} "
+            f"(mean {float(np.mean(red_heights)):.2f}/3) | "
+            f"green tower complete: {sum(h >= 3 for h in green_heights)}/{len(green_heights)} "
+            f"(mean {float(np.mean(green_heights)):.2f}/3) | "
+            f"mean progress {float(np.mean(heights)):.2f}/6"
+        )
     by_scenario = _summarize_by_scenario(results)
     for tag, stats in by_scenario.items():
         print(

@@ -16,6 +16,7 @@ SCENES: tuple[tuple[str, str], ...] = (
     ("scene_stack3.xml", "stack_cubes_3.xml"),
     ("scene_stack_red3.xml", "stack_red_3.xml"),
     ("scene_adaptive_stack.xml", "adaptive_stack.xml"),
+    ("scene_sort_stack.xml", "sort_stack.xml"),
 )
 
 

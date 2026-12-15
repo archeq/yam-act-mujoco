@@ -11,6 +11,7 @@ TaskName = Literal[
     "stack_cubes_3",
     "stack_red_3",
     "adaptive_stack",
+    "sort_stack",
 ]
 
 SUPPORTED_TASKS: tuple[TaskName, ...] = (
@@ -19,6 +20,7 @@ SUPPORTED_TASKS: tuple[TaskName, ...] = (
     "stack_cubes_3",
     "stack_red_3",
     "adaptive_stack",
+    "sort_stack",
 )
 
 TASK_DESCRIPTIONS: dict[str, str] = {
@@ -27,6 +29,7 @@ TASK_DESCRIPTIONS: dict[str, str] = {
     "stack_cubes_3": "Stack the red cube on the blue cube, then stack the yellow cube on the red cube",
     "stack_red_3": "Stack all three red cubes into a tower on the red disk",
     "adaptive_stack": "Stack all red cubes into a tower on the red disk if present, otherwise stack them onto each other",
+    "sort_stack": "Sort the red and green cubes and stack them into two towers on the matching colored disks",
 }
 
 TASK_SCENE_FILES: dict[str, str] = {
@@ -35,6 +38,7 @@ TASK_SCENE_FILES: dict[str, str] = {
     "stack_cubes_3": "stack_cubes_3.xml",
     "stack_red_3": "stack_red_3.xml",
     "adaptive_stack": "adaptive_stack.xml",
+    "sort_stack": "sort_stack.xml",
 }
 
 TASK_CUBE_BODIES: dict[str, tuple[str, ...]] = {
@@ -43,7 +47,21 @@ TASK_CUBE_BODIES: dict[str, tuple[str, ...]] = {
     "stack_cubes_3": ("cube_red", "cube_blue", "cube_yellow"),
     "stack_red_3": ("cube_red_1", "cube_red_2", "cube_red_3"),
     "adaptive_stack": ("cube_red_1", "cube_red_2", "cube_red_3"),
+    "sort_stack": (
+        "cube_red_1",
+        "cube_red_2",
+        "cube_red_3",
+        "cube_green_1",
+        "cube_green_2",
+        "cube_green_3",
+    ),
 }
+
+# sort_stack colour groups and their matching target disks (red tower first, then green).
+SORT_STACK_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("target_red", ("cube_red_1", "cube_red_2", "cube_red_3")),
+    ("target_green", ("cube_green_1", "cube_green_2", "cube_green_3")),
+)
 
 # Balanced (has_disk, num_cubes) modes for adaptive_stack.
 ADAPTIVE_MODES: tuple[tuple[bool, int], ...] = (
@@ -228,6 +246,12 @@ def is_episode_successful(
         )
         return height == 3
 
+    if validated == "sort_stack":
+        return all(
+            tower_height_on_disk(model, data, cubes, disk)[0] == len(cubes)
+            for disk, cubes in SORT_STACK_GROUPS
+        )
+
     if validated == "adaptive_stack":
         active = active_cube_bodies(data, TASK_CUBE_BODIES["adaptive_stack"])
         if not active:
@@ -262,6 +286,36 @@ def task_metrics(
             "tower_height": None,
             "target_height": None,
             "scenario_tag": None,
+        }
+
+    if validated == "sort_stack":
+        heights: list[int] = []
+        errors: list[float] = []
+        yaw_errors: list[float] = []
+        top_z = 0.0
+        for disk, cubes in SORT_STACK_GROUPS:
+            height, ordered = tower_height_on_disk(model, data, cubes, disk)
+            heights.append(height)
+            errors.append(body_to_geom_xy_distance(model, data, ordered[0], disk))
+            errors.extend(
+                body_xy_distance(data, upper, lower)
+                for lower, upper in zip(ordered, ordered[1:], strict=False)
+            )
+            yaw_errors.extend(
+                yaw_alignment_error_deg(body_yaw(data, upper), body_yaw(data, lower))
+                for lower, upper in zip(ordered, ordered[1:], strict=False)
+            )
+            top_z = max(top_z, float(data.body(ordered[-1]).xpos[2]))
+        red_h, green_h = heights
+        return {
+            "primary_error_m": max(errors),
+            "top_cube_z_m": top_z,
+            "yaw_error_deg": max(yaw_errors),
+            "tower_height": red_h + green_h,
+            "target_height": sum(len(cubes) for _, cubes in SORT_STACK_GROUPS),
+            "scenario_tag": None,
+            "red_tower_height": red_h,
+            "green_tower_height": green_h,
         }
 
     if validated == "adaptive_stack":

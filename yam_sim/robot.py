@@ -62,6 +62,16 @@ RED3_POS_MAX = (0.41, 0.16)
 # Spawn rectangle for adaptive_stack when no disk is shown (full workspace).
 ADAPTIVE_NODISK_POS_MIN = (0.24, -0.14)
 ADAPTIVE_NODISK_POS_MAX = (0.40, 0.14)
+# Spawn rectangle and minimum separation for sort_stack: 6 cubes between the red disk
+# (0.26, -0.18) and the green disk (0.26, 0.18).
+SORT_STACK_POS_MIN = (0.24, -0.11)
+SORT_STACK_POS_MAX = (0.43, 0.11)
+SORT_STACK_MIN_SEPARATION = 0.085
+# Minimum XY distance from every cube to both disk centres. The open linear_4310 fingers
+# reach ~7 cm sideways from grasp_site, so a cube picked closer than this to a disk would
+# let the fingers hit a (partially) built tower on it.
+SORT_STACK_DISK_CLEARANCE = 0.105
+SORT_STACK_DISK_XY: tuple[tuple[float, float], ...] = ((0.26, -0.18), (0.26, 0.18))
 # Minimum anchor-distance gap between closest and 2nd-closest cube when no disk is shown.
 MIN_BASE_TIE_MARGIN = 0.035
 MIN_CUBE_SEPARATION = 0.095
@@ -145,6 +155,39 @@ def _sample_separated_xy(
         if len(points) == count:
             return points
     raise RuntimeError(f"Failed to sample {count} separated cube positions after {max_attempts} tries.")
+
+
+def _sample_sort_stack_xy(
+    rng: np.random.Generator,
+    count: int,
+    disk_xys: tuple[tuple[float, float], ...] | np.ndarray,
+    max_restarts: int = 200,
+    tries_per_cube: int = 200,
+) -> list[np.ndarray]:
+    """Sample sort_stack cube positions: pairwise separated and clear of every disk.
+
+    Places cubes one at a time with per-cube retries (a full restart only when a cube
+    cannot be placed), which stays fast for 6 cubes in the tight workspace.
+    """
+    disks = np.asarray(disk_xys, dtype=np.float64)
+    for _ in range(max_restarts):
+        points: list[np.ndarray] = []
+        for _ in range(count):
+            for _ in range(tries_per_cube):
+                candidate = rng.uniform(SORT_STACK_POS_MIN, SORT_STACK_POS_MAX)
+                if np.min(np.linalg.norm(disks - candidate, axis=1)) < SORT_STACK_DISK_CLEARANCE:
+                    continue
+                if all(
+                    float(np.linalg.norm(candidate - prev)) >= SORT_STACK_MIN_SEPARATION
+                    for prev in points
+                ):
+                    points.append(candidate)
+                    break
+            else:
+                break
+        if len(points) == count:
+            return points
+    raise RuntimeError(f"Failed to sample {count} sort_stack cube positions after {max_restarts} restarts.")
 
 
 def _sample_adaptive_nodisk_xy(
@@ -382,6 +425,17 @@ class YAMSim(Robot):
                     _set_cube_pose(self.data, adr, positions[idx], yaw)
                 else:
                     _hide_cube_off_camera(self.data, adr, idx)
+            return
+
+        if self.config.task_name == "sort_stack":
+            cube_names = TASK_CUBE_BODIES["sort_stack"]
+            disk_xys = np.array(
+                [self.model.geom(disk).pos[:2] for disk in ("target_red", "target_green")]
+            )
+            positions = _sample_sort_stack_xy(self.rng, len(cube_names), disk_xys)
+            for name, xy in zip(cube_names, positions, strict=True):
+                yaw = float(self.rng.uniform(-np.pi, np.pi))
+                _set_cube_pose(self.data, self.cube_qposadrs[name], xy, yaw)
             return
 
         cube_names = TASK_CUBE_BODIES[self.config.task_name]
