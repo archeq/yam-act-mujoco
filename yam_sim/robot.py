@@ -241,7 +241,9 @@ class YAMSimConfig(RobotConfig):
     include_wrist_cam: bool = True
     weighted_modes: bool = False
     domain_randomization: bool = False
+    broad_light_dr: bool = False
     swap_disks: bool = False
+    random_swap_disks: bool = False
     stress_test: str | None = None
 
     def resolved_scene_path(self) -> Path:
@@ -264,8 +266,12 @@ class YAMSim(Robot):
     def __init__(self, config: YAMSimConfig):
         super().__init__(config)
         validate_task_name(config.task_name)
-        if config.swap_disks and config.task_name != "sort_stack":
-            raise ValueError("swap_disks=True is only supported for task_name='sort_stack'.")
+        if (config.swap_disks or config.random_swap_disks) and config.task_name != "sort_stack":
+            raise ValueError(
+                "swap_disks / random_swap_disks are only supported for task_name='sort_stack'."
+            )
+        if config.swap_disks and config.random_swap_disks:
+            raise ValueError("swap_disks and random_swap_disks are mutually exclusive.")
         if config.stress_test is not None and config.stress_test not in SUPPORTED_STRESS_TESTS:
             supported = ", ".join(SUPPORTED_STRESS_TESTS)
             raise ValueError(
@@ -363,13 +369,14 @@ class YAMSim(Robot):
         self._nom_cube_friction = self.model.geom_friction[self._dr_cube_geom_ids].copy()
         self._nom_cube_rgba = self.model.geom_rgba[self._dr_cube_geom_ids].copy()
 
-        if self.config.swap_disks:
-            red_id = int(self.model.geom("target_red").id)
-            green_id = int(self.model.geom("target_green").id)
-            red_xy = self.model.geom_pos[red_id, :2].copy()
-            green_xy = self.model.geom_pos[green_id, :2].copy()
-            self.model.geom_pos[red_id, :2] = green_xy
-            self.model.geom_pos[green_id, :2] = red_xy
+        if self.config.task_name == "sort_stack":
+            self._target_red_id = int(self.model.geom("target_red").id)
+            self._target_green_id = int(self.model.geom("target_green").id)
+            self._nom_target_red_xy = self.model.geom_pos[self._target_red_id, :2].copy()
+            self._nom_target_green_xy = self.model.geom_pos[self._target_green_id, :2].copy()
+            if self.config.swap_disks:
+                self.model.geom_pos[self._target_red_id, :2] = self._nom_target_green_xy
+                self.model.geom_pos[self._target_green_id, :2] = self._nom_target_red_xy
 
         self.connected = True
         self._physics_dirty = False
@@ -403,12 +410,29 @@ class YAMSim(Robot):
             self.model.light_pos[0] = self._nom_light_pos[0] + self.dr_rng.uniform(
                 [-0.8, -0.8, -0.8], [0.8, 0.8, 0.8]
             )
+            dir_span = 0.55 if self.config.broad_light_dr else 0.35
             light_dir = self._nom_light_dir[0] + self.dr_rng.uniform(
-                [-0.35, -0.35, 0.0], [0.35, 0.35, 0.0]
+                [-dir_span, -dir_span, 0.0], [dir_span, dir_span, 0.0]
             )
             self.model.light_dir[0] = light_dir / max(float(np.linalg.norm(light_dir)), 1e-6)
-            brightness = float(self.dr_rng.uniform(0.75, 1.25))
-            self.model.light_diffuse[0] = np.clip(self._nom_light_diffuse[0] * brightness, 0.2, 1.0)
+            if self.config.broad_light_dr:
+                brightness = float(self.dr_rng.uniform(0.45, 1.30))
+                tint = self.dr_rng.uniform(0.75, 1.15, size=3)
+                self.model.light_diffuse[0] = np.clip(
+                    self._nom_light_diffuse[0] * brightness * tint, 0.12, 1.0
+                )
+                hl_scale = float(self.dr_rng.uniform(0.45, 1.15))
+                self.model.vis.headlight.diffuse[:] = np.clip(
+                    self._nom_headlight_diffuse * hl_scale * tint, 0.10, 1.0
+                )
+                self.model.vis.headlight.ambient[:] = np.clip(
+                    self._nom_headlight_ambient * hl_scale * tint, 0.05, 0.8
+                )
+            else:
+                brightness = float(self.dr_rng.uniform(0.75, 1.25))
+                self.model.light_diffuse[0] = np.clip(
+                    self._nom_light_diffuse[0] * brightness, 0.2, 1.0
+                )
 
         # 2. Front camera extrinsics jitter (+/- 1.5 cm).
         self.model.cam_pos[self._dr_front_cam_id] = self._nom_cam_pos + self.dr_rng.uniform(
@@ -518,6 +542,14 @@ class YAMSim(Robot):
             return
 
         if self.config.task_name == "sort_stack":
+            if self.config.random_swap_disks:
+                swapped = bool(self.rng.integers(0, 2))
+                if swapped:
+                    self.model.geom_pos[self._target_red_id, :2] = self._nom_target_green_xy
+                    self.model.geom_pos[self._target_green_id, :2] = self._nom_target_red_xy
+                else:
+                    self.model.geom_pos[self._target_red_id, :2] = self._nom_target_red_xy
+                    self.model.geom_pos[self._target_green_id, :2] = self._nom_target_green_xy
             cube_names = TASK_CUBE_BODIES["sort_stack"]
             disk_xys = np.array(
                 [self.model.geom(disk).pos[:2] for disk in ("target_red", "target_green")]

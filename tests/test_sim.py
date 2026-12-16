@@ -516,3 +516,36 @@ def test_invalid_stress_test_and_results_json_metadata(tmp_path: Path) -> None:
     saved = json.loads(results_path.read_text())
     assert saved["swap_disks"] is True
     assert saved["stress_test"] == "light_side"
+
+
+def test_sort_stack_random_swap_disks_and_broad_light_dr() -> None:
+    robot = YAMSim(
+        YAMSimConfig(
+            task_name="sort_stack",
+            width=64,
+            height=64,
+            fps=30,
+            seed=7,
+            domain_randomization=True,
+            broad_light_dr=True,
+            random_swap_disks=True,
+        )
+    )
+    robot.connect()
+    try:
+        seen_signs: set[int] = set()
+        for _ in range(20):
+            robot.reset()
+            seen_signs.add(int(np.sign(robot.model.geom("target_red").pos[1])))
+        assert seen_signs == {-1, 1}, "random_swap_disks must visit both disk placements"
+
+        # Verify expert solves at least one episode with broad lighting DR + random disk swap.
+        expert = Expert(robot.model, fps=30, task_name="sort_stack")
+        for q_target in expert.plan_trajectory(robot.data):
+            robot.send_action(q_to_dict(q_target))
+        assert is_episode_successful(robot.model, robot.data, "sort_stack")
+    finally:
+        robot.disconnect()
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        YAMSim(YAMSimConfig(task_name="sort_stack", swap_disks=True, random_swap_disks=True))

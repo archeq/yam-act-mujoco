@@ -60,6 +60,8 @@ class RecordAutoConfig:
     include_wrist_cam: bool = True
     weighted_modes: bool = False
     domain_randomization: bool = False
+    broad_light_dr: bool = False
+    random_swap_disks: bool = False
     dart_noise_std: float = 0.0
     dart_ar_coeff: float = 0.7
     seed: int | None = None
@@ -82,6 +84,8 @@ class AutoRecorder:
                 include_wrist_cam=cfg.include_wrist_cam,
                 weighted_modes=cfg.weighted_modes,
                 domain_randomization=cfg.domain_randomization,
+                broad_light_dr=cfg.broad_light_dr,
+                random_swap_disks=cfg.random_swap_disks,
             )
         )
         self.dataset = self._create_dataset()
