@@ -534,10 +534,23 @@ def test_sort_stack_random_swap_disks_and_broad_light_dr() -> None:
     robot.connect()
     try:
         seen_signs: set[int] = set()
+        saw_headlight_change = False
+        saw_rgb_tint = False
         for _ in range(20):
             robot.reset()
-            seen_signs.add(int(np.sign(robot.model.geom("target_red").pos[1])))
+            red_y = float(robot.model.geom("target_red").pos[1])
+            green_y = float(robot.model.geom("target_green").pos[1])
+            assert np.isclose(red_y, -green_y, atol=1e-6)
+            seen_signs.add(int(np.sign(red_y)))
+            if not np.allclose(robot.model.vis.headlight.diffuse, robot._nom_headlight_diffuse):
+                saw_headlight_change = True
+            diff_rgb = robot.model.light_diffuse[0]
+            if float(np.max(diff_rgb) - np.min(diff_rgb)) > 0.01:
+                saw_rgb_tint = True
         assert seen_signs == {-1, 1}, "random_swap_disks must visit both disk placements"
+        assert saw_headlight_change, "broad_light_dr must vary headlight diffuse"
+        assert saw_rgb_tint, "broad_light_dr must apply non-uniform RGB tint"
+        assert robot.get_observation()["front"].shape == (64, 64, 3)
 
         # Verify expert solves at least one episode with broad lighting DR + random disk swap.
         expert = Expert(robot.model, fps=30, task_name="sort_stack")
@@ -549,3 +562,5 @@ def test_sort_stack_random_swap_disks_and_broad_light_dr() -> None:
 
     with pytest.raises(ValueError, match="mutually exclusive"):
         YAMSim(YAMSimConfig(task_name="sort_stack", swap_disks=True, random_swap_disks=True))
+    with pytest.raises(ValueError, match="domain_randomization"):
+        YAMSim(YAMSimConfig(task_name="sort_stack", broad_light_dr=True))

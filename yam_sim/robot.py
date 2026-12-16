@@ -272,6 +272,8 @@ class YAMSim(Robot):
             )
         if config.swap_disks and config.random_swap_disks:
             raise ValueError("swap_disks and random_swap_disks are mutually exclusive.")
+        if config.broad_light_dr and not config.domain_randomization:
+            raise ValueError("broad_light_dr=True requires domain_randomization=True.")
         if config.stress_test is not None and config.stress_test not in SUPPORTED_STRESS_TESTS:
             supported = ", ".join(SUPPORTED_STRESS_TESTS)
             raise ValueError(
