@@ -81,6 +81,15 @@ DISK_HIDDEN_Z = -1.0
 # (disk_n1, disk_n2, disk_n3, nodisk_n2, nodisk_n3) -> oversample hard 3-cube modes.
 ADAPTIVE_MODE_WEIGHTS_WEIGHTED: tuple[float, ...] = (0.10, 0.15, 0.25, 0.15, 0.35)
 
+# Controlled Out-Of-Distribution (OOD) evaluation presets outside the training DR ranges.
+SUPPORTED_STRESS_TESTS: tuple[str, ...] = (
+    "light_side",
+    "light_dark",
+    "light_cold",
+    "cam_shift_ood",
+    "physics_ood",
+)
+
 
 def scene_path_for_task(task_name: str) -> Path:
     """Return the installed MuJoCo scene XML path for `task_name`."""
@@ -232,6 +241,8 @@ class YAMSimConfig(RobotConfig):
     include_wrist_cam: bool = True
     weighted_modes: bool = False
     domain_randomization: bool = False
+    swap_disks: bool = False
+    stress_test: str | None = None
 
     def resolved_scene_path(self) -> Path:
         if self.scene_path:
@@ -253,10 +264,20 @@ class YAMSim(Robot):
     def __init__(self, config: YAMSimConfig):
         super().__init__(config)
         validate_task_name(config.task_name)
+        if config.swap_disks and config.task_name != "sort_stack":
+            raise ValueError("swap_disks=True is only supported for task_name='sort_stack'.")
+        if config.stress_test is not None and config.stress_test not in SUPPORTED_STRESS_TESTS:
+            supported = ", ".join(SUPPORTED_STRESS_TESTS)
+            raise ValueError(
+                f"Unsupported stress_test {config.stress_test!r}. Choose from: {supported}."
+            )
         self.config = config
         self.connected = False
         self.rng = np.random.default_rng(config.seed)
         self.dr_rng = np.random.default_rng(None if config.seed is None else config.seed + 200_003)
+        self.stress_rng = np.random.default_rng(
+            None if config.seed is None else config.seed + 400_009
+        )
         self.active_cameras: dict[str, str] = (
             dict(self.cameras) if config.include_wrist_cam else {"front": "front"}
         )
@@ -333,6 +354,8 @@ class YAMSim(Robot):
         self._nom_light_pos = self.model.light_pos.copy()
         self._nom_light_dir = self.model.light_dir.copy()
         self._nom_light_diffuse = self.model.light_diffuse.copy()
+        self._nom_headlight_diffuse = self.model.vis.headlight.diffuse.copy()
+        self._nom_headlight_ambient = self.model.vis.headlight.ambient.copy()
         self._nom_cam_pos = self.model.cam_pos[self._dr_front_cam_id].copy()
         self._nom_floor_rgba = self.model.mat_rgba[self._dr_floor_mat_id].copy()
         self._nom_cube_mass = self.model.body_mass[self._dr_cube_body_ids].copy()
@@ -340,13 +363,40 @@ class YAMSim(Robot):
         self._nom_cube_friction = self.model.geom_friction[self._dr_cube_geom_ids].copy()
         self._nom_cube_rgba = self.model.geom_rgba[self._dr_cube_geom_ids].copy()
 
+        if self.config.swap_disks:
+            red_id = int(self.model.geom("target_red").id)
+            green_id = int(self.model.geom("target_green").id)
+            red_xy = self.model.geom_pos[red_id, :2].copy()
+            green_xy = self.model.geom_pos[green_id, :2].copy()
+            self.model.geom_pos[red_id, :2] = green_xy
+            self.model.geom_pos[green_id, :2] = red_xy
+
         self.connected = True
+        self._physics_dirty = False
         self.reset()
 
-    def _apply_domain_randomization(self) -> None:
-        """Apply visual and physical domain randomization around nominal model parameters."""
+    def _restore_nominal_model(self) -> None:
+        """Restore nominal visual and physical parameters before DR or OOD presets."""
+        if self.model.nlight > 0:
+            self.model.light_pos[:] = self._nom_light_pos
+            self.model.light_dir[:] = self._nom_light_dir
+            self.model.light_diffuse[:] = self._nom_light_diffuse
+        self.model.vis.headlight.diffuse[:] = self._nom_headlight_diffuse
+        self.model.vis.headlight.ambient[:] = self._nom_headlight_ambient
+        self.model.cam_pos[self._dr_front_cam_id] = self._nom_cam_pos
+        self.model.mat_rgba[self._dr_floor_mat_id] = self._nom_floor_rgba
+        for idx, (body_id, geom_id) in enumerate(
+            zip(self._dr_cube_body_ids, self._dr_cube_geom_ids, strict=True)
+        ):
+            self.model.geom_rgba[geom_id] = self._nom_cube_rgba[idx]
+            self.model.body_mass[body_id] = self._nom_cube_mass[idx]
+            self.model.body_inertia[body_id] = self._nom_cube_inertia[idx]
+            self.model.geom_friction[geom_id] = self._nom_cube_friction[idx]
+
+    def _apply_domain_randomization(self) -> bool:
+        """Apply visual and physical DR around nominal parameters; return True if mass/inertia changed."""
         if not self.config.domain_randomization:
-            return
+            return False
 
         # 1. Directional lighting position, direction (shadows), and brightness jitter.
         if self.model.nlight > 0:
@@ -386,7 +436,48 @@ class YAMSim(Robot):
             friction[0] *= float(self.dr_rng.uniform(0.75, 1.35))
             self.model.geom_friction[geom_id] = friction
 
-        mujoco.mj_setConst(self.model, self.data)
+        return True
+
+    def _apply_stress_test(self) -> bool:
+        """Apply a controlled OOD perturbation outside the training DR distribution."""
+        preset = self.config.stress_test
+        if preset is None:
+            return False
+
+        if preset == "light_side":
+            if self.model.nlight > 0:
+                self.model.light_pos[0] = np.array([2.2, 1.5, 1.8], dtype=np.float64)
+                # Aim from light_pos toward the workspace (~(0.25, 0.15, 0)) for crisp side shadows.
+                side_dir = np.array([-0.65, -0.45, -0.60], dtype=np.float64)
+                self.model.light_dir[0] = side_dir / float(np.linalg.norm(side_dir))
+                self.model.light_diffuse[0] = np.array([1.0, 0.95, 0.85], dtype=np.float32)
+            self.model.vis.headlight.diffuse[:] = [0.35, 0.35, 0.35]
+            self.model.vis.headlight.ambient[:] = [0.15, 0.15, 0.15]
+        elif preset == "light_dark":
+            if self.model.nlight > 0:
+                self.model.light_diffuse[0] = np.array([0.28, 0.28, 0.30], dtype=np.float32)
+            self.model.vis.headlight.diffuse[:] = [0.22, 0.22, 0.24]
+            self.model.vis.headlight.ambient[:] = [0.09, 0.09, 0.11]
+        elif preset == "light_cold":
+            if self.model.nlight > 0:
+                self.model.light_diffuse[0] = np.array([0.40, 0.65, 1.00], dtype=np.float32)
+            self.model.vis.headlight.diffuse[:] = [0.35, 0.50, 0.80]
+            self.model.vis.headlight.ambient[:] = [0.15, 0.25, 0.45]
+        elif preset == "cam_shift_ood":
+            signs = self.stress_rng.choice(np.array([-1.0, 1.0]), size=3)
+            mags = self.stress_rng.uniform(0.022, 0.035, size=3)
+            self.model.cam_pos[self._dr_front_cam_id] = self._nom_cam_pos + signs * mags
+        elif preset == "physics_ood":
+            for idx, (body_id, geom_id) in enumerate(
+                zip(self._dr_cube_body_ids, self._dr_cube_geom_ids, strict=True)
+            ):
+                self.model.body_mass[body_id] = self._nom_cube_mass[idx] * 2.2
+                self.model.body_inertia[body_id] = self._nom_cube_inertia[idx] * 2.2
+                friction = self._nom_cube_friction[idx].copy()
+                friction[0] *= 0.50
+                self.model.geom_friction[geom_id] = friction
+            return True
+        return False
 
     def _reset_objects(self) -> None:
         """Randomize task objects (position and, for stacking tasks, random yaw orientation)."""
@@ -457,8 +548,13 @@ class YAMSim(Robot):
 
     def reset(self) -> None:
         """Reset arm to Q_START (with both fingers synced) and randomize task objects."""
-        # Apply DR (and mj_setConst) before mj_resetData so qpos0 does not overwrite Q_START.
-        self._apply_domain_randomization()
+        # Restore nominal parameters, apply DR / OOD preset, and refresh derived constants once.
+        self._restore_nominal_model()
+        dr_physics = self._apply_domain_randomization()
+        ood_physics = self._apply_stress_test()
+        if dr_physics or ood_physics or self._physics_dirty:
+            mujoco.mj_setConst(self.model, self.data)
+            self._physics_dirty = dr_physics or ood_physics
         mujoco.mj_resetData(self.model, self.data)
         q_start_rad = convert_q_scaled_to_radians(self.model, q_start_array())
         self.data.qpos[self.obs_qposadr] = q_start_rad

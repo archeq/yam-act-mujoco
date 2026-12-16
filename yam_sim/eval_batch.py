@@ -34,6 +34,7 @@ import torch
 from yam_sim.expert import Expert
 from yam_sim.robot import (
     ACTUATORS,
+    SUPPORTED_STRESS_TESTS,
     YAMSim,
     YAMSimConfig,
     convert_q_radians_to_scaled,
@@ -416,6 +417,8 @@ def _write_results_json(
     n_action_steps: int | None = None,
     include_wrist_cam: bool = True,
     domain_randomization: bool = False,
+    swap_disks: bool = False,
+    stress_test: str | None = None,
 ) -> None:
     successes = sum(int(r.success) for r in results)
     mean_err = float(np.mean([r.final_error_m for r in results])) if results else 0.0
@@ -427,6 +430,8 @@ def _write_results_json(
         "policy_type": policy_type,
         "include_wrist_cam": include_wrist_cam,
         "domain_randomization": domain_randomization,
+        "swap_disks": swap_disks,
+        "stress_test": stress_test,
         "temporal_ensemble_coeff": temporal_ensemble_coeff,
         "n_action_steps": n_action_steps,
         "seed": seed,
@@ -491,6 +496,17 @@ def _parse_args() -> argparse.Namespace:
         help="Enable visual and physical Domain Randomization on every reset.",
     )
     parser.add_argument(
+        "--swap-disks",
+        action="store_true",
+        help="Swap target_red and target_green disk positions (sort_stack shortcut test).",
+    )
+    parser.add_argument(
+        "--stress-test",
+        choices=SUPPORTED_STRESS_TESTS,
+        default=None,
+        help="Apply a controlled OOD stress-test preset outside the training DR range.",
+    )
+    parser.add_argument(
         "--temporal-ensemble-coeff",
         type=float,
         default=None,
@@ -533,6 +549,8 @@ def main() -> None:
             seed=args.seed,
             include_wrist_cam=include_wrist_cam,
             domain_randomization=args.domain_randomization,
+            swap_disks=args.swap_disks,
+            stress_test=args.stress_test,
         )
     )
     robot.connect()
@@ -614,6 +632,8 @@ def main() -> None:
             n_action_steps=args.n_action_steps,
             include_wrist_cam=include_wrist_cam,
             domain_randomization=args.domain_randomization,
+            swap_disks=args.swap_disks,
+            stress_test=args.stress_test,
         )
         print(f"Saved JSON summary: {args.results}")
 

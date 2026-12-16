@@ -25,6 +25,7 @@ from yam_sim.robot import (
     SORT_STACK_MIN_SEPARATION,
     SORT_STACK_POS_MAX,
     SORT_STACK_POS_MIN,
+    SUPPORTED_STRESS_TESTS,
     YAMSim,
     YAMSimConfig,
     clip_q,
@@ -398,3 +399,120 @@ def test_domain_randomization_varies_without_drift_and_expert_succeeds() -> None
     finally:
         base.disconnect()
         dr.disconnect()
+
+
+def test_sort_stack_swap_disks_preserves_cube_layout_and_expert_solves() -> None:
+    normal = YAMSim(YAMSimConfig(task_name="sort_stack", width=64, height=64, seed=1000))
+    swapped = YAMSim(
+        YAMSimConfig(task_name="sort_stack", width=64, height=64, seed=1000, swap_disks=True)
+    )
+    normal.connect()
+    swapped.connect()
+    try:
+        assert np.allclose(
+            swapped.model.geom("target_red").pos[:2],
+            normal.model.geom("target_green").pos[:2],
+        )
+        assert np.allclose(
+            swapped.model.geom("target_green").pos[:2],
+            normal.model.geom("target_red").pos[:2],
+        )
+        # Paired cube layouts stay identical for the same seed.
+        for name in TASK_CUBE_BODIES["sort_stack"]:
+            assert np.allclose(
+                normal.data.body(name).xpos, swapped.data.body(name).xpos, atol=1e-9
+            )
+
+        expert = Expert(swapped.model, fps=30, task_name="sort_stack")
+        for q_target in expert.plan_trajectory(swapped.data):
+            swapped.send_action(q_to_dict(q_target))
+        assert is_episode_successful(swapped.model, swapped.data, "sort_stack")
+    finally:
+        normal.disconnect()
+        swapped.disconnect()
+
+    with pytest.raises(ValueError, match="sort_stack"):
+        YAMSim(YAMSimConfig(task_name="adaptive_stack", swap_disks=True))
+
+
+@pytest.mark.parametrize("preset", SUPPORTED_STRESS_TESTS)
+def test_stress_test_presets_apply_cleanly_without_changing_cube_layout(preset: str) -> None:
+    base = YAMSim(YAMSimConfig(task_name="adaptive_stack", width=64, height=64, seed=1000))
+    ood = YAMSim(
+        YAMSimConfig(
+            task_name="adaptive_stack", width=64, height=64, seed=1000, stress_test=preset
+        )
+    )
+    base.connect()
+    ood.connect()
+    try:
+        for name in TASK_CUBE_BODIES["adaptive_stack"]:
+            assert np.allclose(base.data.body(name).xpos, ood.data.body(name).xpos, atol=1e-9)
+        base_obs = base.get_observation()
+        ood_obs = ood.get_observation()
+        assert ood_obs["front"].shape == (64, 64, 3)
+
+        if preset.startswith("light_"):
+            mean_diff = float(
+                np.mean(
+                    np.abs(
+                        ood_obs["front"].astype(np.float32)
+                        - base_obs["front"].astype(np.float32)
+                    )
+                )
+            )
+            assert mean_diff > 5.0, f"{preset} should visibly alter rendered observations"
+            if preset == "light_side":
+                # Directional ray from light_pos must aim toward the workspace (negative X/Y/Z).
+                assert np.all(ood.model.light_dir[0] < 0.0)
+        elif preset == "cam_shift_ood":
+            delta = np.abs(ood.model.cam_pos[ood._dr_front_cam_id] - ood._nom_cam_pos)
+            assert np.all(delta >= 0.022 - 1e-9) and np.all(delta <= 0.035 + 1e-9)
+            first_cam = ood.model.cam_pos[ood._dr_front_cam_id].copy()
+            ood.reset()
+            delta2 = np.abs(ood.model.cam_pos[ood._dr_front_cam_id] - ood._nom_cam_pos)
+            assert np.all(delta2 >= 0.022 - 1e-9) and np.all(delta2 <= 0.035 + 1e-9)
+            assert not np.allclose(first_cam, ood.model.cam_pos[ood._dr_front_cam_id])
+        elif preset == "physics_ood":
+            for idx, (body_id, geom_id) in enumerate(
+                zip(ood._dr_cube_body_ids, ood._dr_cube_geom_ids, strict=True)
+            ):
+                assert np.isclose(ood.model.body_mass[body_id], ood._nom_cube_mass[idx] * 2.2)
+                assert np.allclose(
+                    ood.model.body_inertia[body_id], ood._nom_cube_inertia[idx] * 2.2
+                )
+                assert np.isclose(
+                    ood.model.geom_friction[geom_id, 0], ood._nom_cube_friction[idx, 0] * 0.50
+                )
+            # Confirm mj_setConst updated derived inverse mass weight.
+            cube0_id = ood._dr_cube_body_ids[0]
+            assert np.isclose(
+                ood.model.body_invweight0[cube0_id, 0],
+                base.model.body_invweight0[cube0_id, 0] / 2.2,
+                rtol=1e-4,
+            )
+    finally:
+        base.disconnect()
+        ood.disconnect()
+
+
+def test_invalid_stress_test_and_results_json_metadata(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="stress_test"):
+        YAMSim(YAMSimConfig(task_name="adaptive_stack", stress_test="nonexistent"))
+
+    results_path = tmp_path / "results.json"
+    _write_results_json(
+        results_path,
+        mode="policy",
+        task_name="sort_stack",
+        policy="dummy",
+        policy_type="act",
+        seed=1000,
+        duration_s=55.0,
+        results=[],
+        swap_disks=True,
+        stress_test="light_side",
+    )
+    saved = json.loads(results_path.read_text())
+    assert saved["swap_disks"] is True
+    assert saved["stress_test"] == "light_side"
