@@ -346,24 +346,35 @@ def _evaluate_policy(
 
         try:
             for step in range(steps):
-                obs = robot.get_observation()
-                frame = build_dataset_frame(obs_features, obs, prefix=OBS_STR)
-                action_tensor = predict_action(
-                    frame,
-                    policy,
-                    device,
-                    preprocessor,
-                    postprocessor,
-                    use_amp=False,
-                    task=task,
-                    robot_type=robot.name,
+                queue = getattr(policy, "_action_queue", None)
+                can_pop_queued = (
+                    not display_data
+                    and queue is not None
+                    and len(queue) > 0
+                    and getattr(policy.config, "temporal_ensemble_coeff", None) is None
                 )
+                if can_pop_queued:
+                    with torch.inference_mode():
+                        action_tensor = postprocessor(policy.select_action({}))
+                else:
+                    obs = robot.get_observation()
+                    frame = build_dataset_frame(obs_features, obs, prefix=OBS_STR)
+                    action_tensor = predict_action(
+                        frame,
+                        policy,
+                        device,
+                        preprocessor,
+                        postprocessor,
+                        use_amp=False,
+                        task=task,
+                        robot_type=robot.name,
+                    )
                 action = q_to_dict(action_tensor.squeeze(0).cpu().numpy()[: len(ACTUATORS)])
                 robot.send_action(action)
 
                 if video is not None:
                     video.add()
-                if log_rerun is not None:
+                if log_rerun is not None and not can_pop_queued:
                     log_rerun(observation=obs, action=action)
                 if first_success_s is None and is_episode_successful(robot.model, robot.data, task_name):
                     first_success_s = (step + 1) / robot.config.fps
